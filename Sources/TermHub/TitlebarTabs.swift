@@ -11,9 +11,11 @@ struct TitlebarTabs: View {
         HStack(spacing: 6) {
             Color.clear.frame(width: trafficLightsWidth)
 
-            TitlebarTab(title: "Hosts", symbol: "server.rack", isSelected: store.selectedTab == .hosts) {
+            // Pestaña fija y compacta: solo ícono.
+            TitlebarTab(title: nil, symbol: "square.grid.2x2", isSelected: store.selectedTab == .hosts) {
                 store.selectedTab = .hosts
             }
+            .help("Hosts (⌘1)")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -36,7 +38,7 @@ struct TitlebarTabs: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Theme.secondaryText)
-            .help("Nueva conexión (⌘T)")
+            .help("Nueva terminal (⌘T)")
 
             Spacer(minLength: 0)
         }
@@ -50,7 +52,7 @@ struct TitlebarTabs: View {
 }
 
 private struct TitlebarTab: View {
-    let title: String
+    let title: String?
     let symbol: String
     let isSelected: Bool
     var onClose: (() -> Void)?
@@ -60,7 +62,9 @@ private struct TitlebarTab: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: symbol).imageScale(.small)
-            Text(title).lineLimit(1)
+            if let title {
+                Text(title).lineLimit(1).frame(maxWidth: 160, alignment: .leading).fixedSize()
+            }
             if let onClose {
                 Button(action: onClose) { Image(systemName: "xmark").imageScale(.small) }
                     .buttonStyle(.plain)
@@ -72,7 +76,6 @@ private struct TitlebarTab: View {
         .foregroundStyle(isSelected ? .white : Theme.secondaryText)
         .padding(.horizontal, 10)
         .frame(height: 26)
-        .frame(maxWidth: 200)
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(isSelected ? Theme.tabSelected : (hovering ? Theme.card : .clear))

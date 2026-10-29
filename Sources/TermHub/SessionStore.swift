@@ -3,18 +3,20 @@ import Foundation
 import GhosttyTerminal
 import TermHubCore
 
-/// Una pestaña de terminal: un destino + su superficie de Ghostty ejecutando `ssh`.
+/// Una pestaña de terminal: `ssh` a un destino, o el shell local cuando `command` es nil.
 @MainActor
 final class TerminalSession: Identifiable {
     let id = UUID()
     let title: String
     let terminal: TerminalViewState
 
-    init(title: String, command: String, controller: TerminalController) {
+    init(title: String, command: String?, controller: TerminalController) {
         self.title = title
         terminal = TerminalViewState(controller: controller)
         terminal.configuration = TerminalSurfaceOptions(
             backend: .exec,
+            // Sin comando, Ghostty lanza el shell por defecto del usuario.
+            workingDirectory: command == nil ? FileManager.default.homeDirectoryForCurrentUser.path : nil,
             command: command,
             // Si ssh falla, la pestaña queda abierta mostrando el error.
             waitAfterCommand: true
@@ -196,7 +198,7 @@ final class SessionStore: ObservableObject {
         search = ""
     }
 
-    private func start(title: String, command: String) {
+    private func start(title: String, command: String?) {
         let session = TerminalSession(title: title, command: command, controller: controller)
         // Ghostty pide cerrar la superficie (tecla tras "Process exited"): quitar la pestaña.
         let id = session.id
@@ -252,10 +254,9 @@ final class SessionStore: ObservableObject {
         selectedTab = tabs[(index + offset + tabs.count) % tabs.count]
     }
 
+    /// Cmd+T / botón +: abre una terminal local. Hosts queda en su pestaña fija.
     func newTab() {
-        selectedTab = .hosts
-        section = .hosts
-        focusSearch()
+        start(title: "Local", command: nil)
     }
 
     func focusSearch() {

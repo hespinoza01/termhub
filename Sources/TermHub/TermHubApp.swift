@@ -18,7 +18,7 @@ struct TermHubApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Nueva pestaña") { store.newTab() }
+                Button("Nueva terminal") { store.newTab() }
                     .keyboardShortcut("t", modifiers: .command)
             }
             CommandGroup(replacing: .saveItem) {
