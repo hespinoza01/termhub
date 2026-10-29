@@ -50,3 +50,16 @@ public struct QuickConnectTarget: Equatable, Sendable {
         return "/usr/bin/ssh \(portFlag)-- \(destination)"
     }
 }
+
+/// Qué abrir con lo escrito en la barra: un alias exacto de `~/.ssh/config`
+/// o un destino manual. Nunca adivina a partir del filtro de búsqueda.
+public enum QuickConnectResolution: Equatable, Sendable {
+    case alias(String)
+    case target(QuickConnectTarget)
+
+    public static func resolve(_ input: String, aliases: [String]) -> QuickConnectResolution? {
+        let text = input.trimmingCharacters(in: .whitespaces)
+        if aliases.contains(text) { return .alias(text) }
+        return QuickConnectTarget(text).map(QuickConnectResolution.target)
+    }
+}

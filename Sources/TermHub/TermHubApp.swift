@@ -13,6 +13,7 @@ struct TermHubApp: App {
                 .environmentObject(store)
                 .frame(minWidth: 960, minHeight: 600)
                 .preferredColorScheme(.dark)
+                .onAppear { appDelegate.store = store }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -29,6 +30,10 @@ struct TermHubApp: App {
                     .keyboardShortcut("[", modifiers: [.command, .shift])
                 Button("Pestaña siguiente") { store.selectAdjacentTab(1) }
                     .keyboardShortcut("]", modifiers: [.command, .shift])
+                Button("Pestaña anterior") { store.selectAdjacentTab(-1) }
+                    .keyboardShortcut(.tab, modifiers: [.control, .shift])
+                Button("Pestaña siguiente") { store.selectAdjacentTab(1) }
+                    .keyboardShortcut(.tab, modifiers: .control)
                 Divider()
                 ForEach(1...9, id: \.self) { number in
                     Button("Ir a pestaña \(number)") { store.selectTab(at: number - 1) }
@@ -41,11 +46,42 @@ struct TermHubApp: App {
 
 /// Lanzado con `swift run` no hay bundle .app: forzamos política regular para
 /// que la ventana tome foco y reciba teclado.
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var store: SessionStore?
+    /// Ya se confirmó la salida desde el botón rojo: no volver a preguntar.
+    private var quitConfirmed = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        // La ventana de SwiftUI aparece después; se engancha su botón rojo cuando toma foco.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let window = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated { self?.interceptCloseButton(of: window) }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if quitConfirmed || store?.confirmQuit() != false { return .terminateNow }
+        return .terminateCancel
+    }
+
+    /// Cerrar la única ventana sale de la app: el botón rojo pide la misma
+    /// confirmación que Cmd+Q en vez de cerrar las sesiones sin avisar.
+    private func interceptCloseButton(of window: NSWindow) {
+        guard let button = window.standardWindowButton(.closeButton), button.action != #selector(closeClicked) else { return }
+        button.target = self
+        button.action = #selector(closeClicked)
+    }
+
+    @objc private func closeClicked() {
+        guard store?.confirmQuit() != false else { return }
+        quitConfirmed = true
+        NSApp.terminate(nil)
+    }
 }

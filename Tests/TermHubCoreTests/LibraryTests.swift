@@ -39,3 +39,42 @@ import Testing
         #expect(selectionAfterClosing(1, in: [1, 2, 3], selected: 3) == 3)
     }
 }
+
+@Suite struct LibraryQuarantineTests {
+    private func makeDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test func corruptFileIsMovedAside() throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.json")
+        try Data("{ roto".utf8).write(to: url)
+
+        let result = try Library.loadOrQuarantine(from: url, now: Date(timeIntervalSince1970: 0))
+        #expect(result.library == Library())
+        #expect(result.quarantinedTo?.lastPathComponent == "library.json.corrupt-1970-01-01T00-00-00Z")
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(try Data(contentsOf: #require(result.quarantinedTo)) == Data("{ roto".utf8))
+    }
+
+    @Test func validFileLoadsWithoutQuarantine() throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.json")
+        let library = Library(groups: [HostGroup(name: "g")])
+        try library.save(to: url)
+
+        let result = try Library.loadOrQuarantine(from: url)
+        #expect(result.library == library)
+        #expect(result.quarantinedTo == nil)
+    }
+
+    @Test func missingFileIsEmpty() throws {
+        let result = try Library.loadOrQuarantine(from: URL(fileURLWithPath: "/nonexistent/library.json"))
+        #expect(result.library == Library())
+        #expect(result.quarantinedTo == nil)
+    }
+}

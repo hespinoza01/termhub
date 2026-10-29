@@ -22,6 +22,18 @@ final class TerminalSession: Identifiable {
     }
 }
 
+private extension TerminalConfiguration {
+    /// Ghostty trae atajos de pestañas propios que se comen la tecla antes que el
+    /// menú de TermHub cuando la terminal tiene foco. Se desactivan para que
+    /// lleguen al menú (Cmd+T, Cmd+W, Cmd+1…9, Cmd+Shift+[ ], Ctrl+Tab).
+    func unbindingAppShortcuts() -> TerminalConfiguration {
+        var keys = ["super+t", "super+w", "super+alt+w", "super+shift+[", "super+shift+]",
+                    "ctrl+tab", "ctrl+shift+tab"]
+        keys += (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
+        return keys.reduce(self) { $0.custom("keybind", "\($1)=unbind") }
+    }
+}
+
 enum AppTab: Hashable {
     case hosts
     case session(UUID)
@@ -76,16 +88,25 @@ final class SessionStore: ObservableObject {
             // Los servidores remotos no tienen el terminfo `xterm-ghostty`; sin esto
             // zsh/readline redibujan mal la línea y el texto aparece duplicado.
             .custom("term", "xterm-256color")
+            .unbindingAppShortcuts()
     )
 
     private let libraryURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/TermHub/library.json")
 
+    /// Si library.json existe pero no se pudo leer ni apartar, no se escribe encima.
+    private var isLibraryWriteBlocked = false
+
     init() {
         do {
-            library = try Library.load(from: libraryURL)
+            let result = try Library.loadOrQuarantine(from: libraryURL)
+            library = result.library
+            if let moved = result.quarantinedTo {
+                lastError = "library.json estaba dañado; se guardó como \(moved.lastPathComponent) y se empezó vacío."
+            }
         } catch {
-            lastError = "No se pudo leer library.json: \(error.localizedDescription)"
+            isLibraryWriteBlocked = true
+            lastError = "No se pudo leer library.json: \(error.localizedDescription). Los cambios de grupos no se guardarán."
         }
         reloadHosts()
     }
@@ -140,6 +161,10 @@ final class SessionStore: ObservableObject {
     }
 
     private func updateLibrary(_ change: (inout Library) -> Void) {
+        guard !isLibraryWriteBlocked else {
+            lastError = "library.json no se pudo leer al iniciar; no se guardan cambios para no perderlo."
+            return
+        }
         var copy = library
         change(&copy)
         do {
@@ -159,12 +184,12 @@ final class SessionStore: ObservableObject {
 
     /// Botón Conectar / Enter en la barra: alias exacto o `usuario@host[:puerto]`.
     func quickConnect() {
-        let text = search.trimmingCharacters(in: .whitespaces)
-        if let host = hosts.first(where: { $0.alias == text }) ?? (visibleHosts.count == 1 ? visibleHosts.first : nil) {
-            open(host)
-        } else if let target = QuickConnectTarget(text) {
+        switch QuickConnectResolution.resolve(search, aliases: hosts.map(\.alias)) {
+        case let .alias(alias):
+            if let host = hosts.first(where: { $0.alias == alias }) { open(host) }
+        case let .target(target):
             start(title: target.destination, command: target.sshCommand)
-        } else {
+        case nil:
             lastError = "Destino inválido. Usa un alias o usuario@host[:puerto]."
             return
         }
@@ -190,13 +215,27 @@ final class SessionStore: ObservableObject {
         if current == id { selectedTab = next.map(AppTab.session) ?? .hosts }
     }
 
-    /// Cmd+W: cierra la sesión activa; en la pestaña Hosts cierra la ventana.
+    /// Cmd+W: cierra la sesión activa. La pestaña Hosts es fija: ahí no hace nada,
+    /// para que un Cmd+W de más no cierre la app con sesiones abiertas.
     func closeCurrent() {
         if case let .session(id) = selectedTab {
             close(id)
         } else {
-            NSApp.keyWindow?.performClose(nil)
+            NSSound.beep()
         }
+    }
+
+    /// Pregunta antes de salir si hay sesiones abiertas.
+    func confirmQuit() -> Bool {
+        guard !sessions.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.messageText = "¿Salir de TermHub?"
+        alert.informativeText = sessions.count == 1
+            ? "Hay 1 sesión abierta; se cerrará."
+            : "Hay \(sessions.count) sesiones abiertas; se cerrarán."
+        alert.addButton(withTitle: "Salir")
+        alert.addButton(withTitle: "Cancelar")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     // MARK: - Navegación de pestañas

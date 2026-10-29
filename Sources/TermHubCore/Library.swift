@@ -57,6 +57,23 @@ public struct Library: Codable, Equatable, Sendable {
         return try JSONDecoder().decode(Library.self, from: Data(contentsOf: url))
     }
 
+    /// Como `load`, pero un JSON ilegible se aparta como `<nombre>.corrupt-<fecha>`
+    /// y se devuelve una biblioteca vacía, para que el siguiente guardado no lo pise.
+    /// Lanza si no se puede leer ni apartar: en ese caso no hay que escribir.
+    public static func loadOrQuarantine(from url: URL, now: Date = Date()) throws -> (library: Library, quarantinedTo: URL?) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return (Library(), nil) }
+        let data = try Data(contentsOf: url)
+        do {
+            return (try JSONDecoder().decode(Library.self, from: data), nil)
+        } catch {
+            let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
+            let target = url.deletingLastPathComponent()
+                .appendingPathComponent("\(url.lastPathComponent).corrupt-\(stamp)")
+            try FileManager.default.moveItem(at: url, to: target)
+            return (Library(), target)
+        }
+    }
+
     public func save(to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()

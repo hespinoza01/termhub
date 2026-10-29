@@ -17,3 +17,24 @@ import Testing
         #expect(QuickConnectTarget(input) == nil)
     }
 }
+
+@Suite struct QuickConnectResolutionTests {
+    let aliases = ["pcsnu-core", "pcsnu-web"]
+
+    @Test func exactAliasWins() {
+        #expect(QuickConnectResolution.resolve(" pcsnu-core ", aliases: aliases) == .alias("pcsnu-core"))
+    }
+
+    @Test func partialTextIsNeverAnAlias() {
+        // Antes, si el filtro dejaba un solo host visible, "pcsnu-c" abría ese host.
+        #expect(QuickConnectResolution.resolve("pcsnu-c", aliases: aliases) == .target(QuickConnectTarget("pcsnu-c")!))
+    }
+
+    @Test func manualDestination() {
+        #expect(QuickConnectResolution.resolve("root@10.0.0.5:2222", aliases: aliases) == .target(QuickConnectTarget("root@10.0.0.5:2222")!))
+    }
+
+    @Test func invalidInput() {
+        #expect(QuickConnectResolution.resolve("host;id", aliases: aliases) == nil)
+    }
+}
