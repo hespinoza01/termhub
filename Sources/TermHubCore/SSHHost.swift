@@ -25,6 +25,19 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
 
     /// Comando que la superficie de Ghostty ejecuta en la PTY.
     public var sshCommand: String? {
-        isSafeAlias ? "/usr/bin/ssh -- \(alias)" : nil
+        sshCommand(controlPath: nil)
+    }
+
+    /// Con `controlPath`, la sesión abre su propio ControlMaster ahí: un canal lateral
+    /// para consultas ocultas (detección del SO) sin volver a autenticar.
+    public func sshCommand(controlPath: String?) -> String? {
+        guard isSafeAlias else { return nil }
+        guard let controlPath, Self.isShellSafePath(controlPath) else { return "/usr/bin/ssh -- \(alias)" }
+        return "/usr/bin/ssh -o ControlMaster=auto -o ControlPath=\(controlPath) -- \(alias)"
+    }
+
+    /// La ruta va sin comillas en un comando que interpreta el shell.
+    static func isShellSafePath(_ path: String) -> Bool {
+        path.hasPrefix("/") && path.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/._-".contains($0)) }
     }
 }

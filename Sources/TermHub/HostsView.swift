@@ -9,6 +9,9 @@ struct HostsView: View {
     @State private var creatingGroup = false
     /// Al crear un grupo desde el menú de un host, se le asigna ese host.
     @State private var pendingGroupAlias: String?
+    /// Hoja del editor abierta: `.some(nil)` = host nuevo.
+    @State private var editing: ManagedHost??
+    @State private var deletingAlias: String?
 
     private let columns = [GridItem(.adaptive(minimum: 260), spacing: 12)]
 
@@ -34,6 +37,19 @@ struct HostsView: View {
             TextField("Nombre", text: $newGroupName)
             Button("Crear") { createGroup() }
             Button("Cancelar", role: .cancel) { pendingGroupAlias = nil }
+        }
+        .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+            HostEditorView(original: editing ?? nil)
+        }
+        .confirmationDialog(
+            "¿Eliminar \(deletingAlias ?? "")?",
+            isPresented: Binding(get: { deletingAlias != nil }, set: { if !$0 { deletingAlias = nil } })
+        ) {
+            Button("Eliminar", role: .destructive) {
+                if let alias = deletingAlias { store.deleteHost(alias) }
+            }
+        } message: {
+            Text("Se quita de ~/.ssh/termhub.conf.")
         }
     }
 
@@ -61,9 +77,7 @@ struct HostsView: View {
 
     private var actionsRow: some View {
         HStack(spacing: 10) {
-            Button { } label: { Label("Nuevo host", systemImage: "plus") }
-                .disabled(true)
-                .help("El editor de hosts llega en la fase 1. Por ahora edita ~/.ssh/config.")
+            Button { editing = .some(nil) } label: { Label("Nuevo host", systemImage: "plus") }
             Button { pendingGroupAlias = nil; creatingGroup = true } label: {
                 Label("Nuevo grupo", systemImage: "folder.badge.plus")
             }
@@ -145,6 +159,10 @@ struct HostsView: View {
         Button("Copiar alias") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(host.alias, forType: .string)
+        }
+        if let managed = store.managedHost(host.alias) {
+            Button("Editar…") { editing = .some(managed) }
+            Button("Eliminar…", role: .destructive) { deletingAlias = host.alias }
         }
         Divider()
         Menu("Grupo") {

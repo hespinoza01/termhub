@@ -68,6 +68,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
 @MainActor
 final class SessionStore: ObservableObject {
     @Published private(set) var hosts: [SSHHost] = []
+    /// Hosts de `~/.ssh/termhub.conf`: los únicos que la app puede editar o borrar.
+    @Published private(set) var managedHosts: [ManagedHost] = []
     @Published private(set) var library = Library()
     @Published private(set) var sessions: [TerminalSession] = []
     @Published var selectedTab: AppTab = .hosts
@@ -93,6 +95,14 @@ final class SessionStore: ObservableObject {
             .unbindingAppShortcuts()
     )
 
+    private let sshDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+    private var managedFile: ManagedHostsFile { ManagedHostsFile(sshDirectory: sshDirectory) }
+
+    /// Sockets de ControlMaster por sesión. Ruta corta y sin espacios: va en el
+    /// comando de la PTY y los sockets Unix tienen un límite de ~104 bytes.
+    private let socketDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/TermHub/s")
+
     private let libraryURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/TermHub/library.json")
 
@@ -116,12 +126,14 @@ final class SessionStore: ObservableObject {
     // MARK: - Hosts
 
     func reloadHosts() {
+        let file = managedFile
         Task {
-            let ssh = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
-            let parsed = await Task.detached {
-                SSHConfigParser.load(from: ssh.appendingPathComponent("config"), sshDirectory: ssh)
+            let (parsed, managed) = await Task.detached {
+                (SSHConfigParser.load(from: file.sshDirectory.appendingPathComponent("config"), sshDirectory: file.sshDirectory),
+                 (try? file.load()) ?? [])
             }.value
             hosts = parsed.filter(\.isSafeAlias)
+            managedHosts = managed
         }
     }
 
@@ -137,6 +149,56 @@ final class SessionStore: ObservableObject {
 
     func hostCount(in group: HostGroup) -> Int {
         library.hostCount(in: group, among: hosts.map(\.alias))
+    }
+
+    func managedHost(_ alias: String) -> ManagedHost? {
+        managedHosts.first { $0.alias == alias }
+    }
+
+    /// Crea o reemplaza (`originalAlias`) un host en `termhub.conf`. Devuelve el error a mostrar.
+    func saveHost(_ host: ManagedHost, replacing originalAlias: String?) -> String? {
+        do { try host.validate() } catch {
+            return switch error as? ManagedHost.Invalid {
+            case .alias: "Alias inválido: solo letras, números, punto, guion y guion bajo."
+            case .hostName: "Host inválido: usa un nombre o IP sin espacios."
+            case .user: "Usuario inválido."
+            case .port: "Puerto inválido (1-65535)."
+            case nil: error.localizedDescription
+            }
+        }
+        if host.alias != originalAlias, hosts.contains(where: { $0.alias == host.alias }) {
+            return "Ya existe un host \(host.alias)."
+        }
+        var updated = managedHosts.filter { $0.alias != originalAlias }
+        updated.append(host)
+        do {
+            try managedFile.save(updated)
+        } catch {
+            return "No se pudo guardar ~/.ssh/termhub.conf: \(error.localizedDescription)"
+        }
+        if let originalAlias, originalAlias != host.alias, let meta = library.hosts[originalAlias] {
+            updateLibrary {
+                $0.hosts[originalAlias] = nil
+                $0.hosts[host.alias] = meta
+            }
+        }
+        managedHosts = updated
+        reloadHosts()
+        return nil
+    }
+
+    func deleteHost(_ alias: String) {
+        let updated = managedHosts.filter { $0.alias != alias }
+        do {
+            try managedFile.save(updated)
+        } catch {
+            lastError = "No se pudo guardar ~/.ssh/termhub.conf: \(error.localizedDescription)"
+            return
+        }
+        if library.hosts[alias] != nil { updateLibrary { $0.hosts[alias] = nil } }
+        if selectedHost == alias { selectedHost = nil }
+        managedHosts = updated
+        reloadHosts()
     }
 
     // MARK: - Biblioteca
@@ -180,8 +242,32 @@ final class SessionStore: ObservableObject {
     // MARK: - Sesiones
 
     func open(_ host: SSHHost) {
-        guard let command = host.sshCommand else { return }
+        // Solo hace falta el canal lateral si todavía no sabemos el SO.
+        let needsOS = library.metadata(for: host.alias).os == nil
+        let controlPath = needsOS ? newControlPath() : nil
+        guard let command = host.sshCommand(controlPath: controlPath) else { return }
         start(title: host.alias, command: command)
+        if let controlPath { detectOS(of: host.alias, through: controlPath) }
+    }
+
+    private func newControlPath() -> String? {
+        do {
+            try FileManager.default.createDirectory(
+                at: socketDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            // createDirectory no cambia permisos de un directorio que ya existía.
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: socketDirectory.path)
+        } catch {
+            return nil
+        }
+        return socketDirectory.appendingPathComponent(String(UUID().uuidString.prefix(8))).path
+    }
+
+    private func detectOS(of alias: String, through controlPath: String) {
+        Task {
+            guard let os = await OSProbe.detect(alias: alias, controlPath: controlPath),
+                  library.metadata(for: alias).os == nil else { return }
+            setOS(os, for: alias)
+        }
     }
 
     /// Botón Conectar / Enter en la barra: alias exacto o `usuario@host[:puerto]`.

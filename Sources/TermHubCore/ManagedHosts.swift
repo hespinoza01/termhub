@@ -1,0 +1,139 @@
+import Foundation
+
+/// Host creado desde TermHub. Vive en `~/.ssh/termhub.conf`, el único archivo de
+/// ssh que TermHub reescribe; `~/.ssh/config` solo recibe una línea `Include`.
+public struct ManagedHost: Equatable, Sendable {
+    public var alias: String
+    public var hostName: String
+    public var user: String?
+    public var port: Int?
+    /// Firma con el agente SSH de Bitwarden en vez de `SSH_AUTH_SOCK`.
+    public var useBitwardenAgent: Bool
+
+    public static let bitwardenAgent = "~/Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock"
+
+    public init(alias: String, hostName: String, user: String? = nil, port: Int? = nil, useBitwardenAgent: Bool = true) {
+        self.alias = alias
+        self.hostName = hostName
+        self.user = user
+        self.port = port
+        self.useBitwardenAgent = useBitwardenAgent
+    }
+
+    public enum Invalid: Error, Equatable {
+        case alias, hostName, user, port
+    }
+
+    /// Cada valor termina dentro de un archivo de ssh_config: sin espacios,
+    /// comillas ni saltos de línea, y sin empezar con `-`.
+    public func validate() throws {
+        guard SSHHost(alias: alias).isSafeAlias else { throw Invalid.alias }
+        guard Self.isSafe(hostName, extra: ".-:") else { throw Invalid.hostName }
+        if let user { guard Self.isSafe(user, extra: "._-") else { throw Invalid.user } }
+        if let port { guard (1...65535).contains(port) else { throw Invalid.port } }
+    }
+
+    private static func isSafe(_ value: String, extra: String) -> Bool {
+        !value.isEmpty && !value.hasPrefix("-")
+            && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || extra.contains($0)) }
+    }
+
+    var block: String {
+        var lines = ["Host \(alias)", "  HostName \(hostName)"]
+        if let user { lines.append("  User \(user)") }
+        if let port { lines.append("  Port \(port)") }
+        if useBitwardenAgent {
+            lines.append("  IdentityAgent \(Self.bitwardenAgent)")
+            lines.append("  IdentitiesOnly no")
+        }
+        lines.append("  ServerAliveInterval 30")
+        lines.append("  ServerAliveCountMax 4")
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Lectura y escritura de `~/.ssh/termhub.conf` y su `Include` en `~/.ssh/config`.
+public struct ManagedHostsFile: Sendable {
+    public static let fileName = "termhub.conf"
+    static let header = "# Administrado por TermHub. Los cambios hechos a mano se pierden al guardar desde la app."
+
+    public let sshDirectory: URL
+
+    public init(sshDirectory: URL) {
+        self.sshDirectory = sshDirectory
+    }
+
+    var fileURL: URL { sshDirectory.appendingPathComponent(Self.fileName) }
+    var configURL: URL { sshDirectory.appendingPathComponent("config") }
+
+    public func load() throws -> [ManagedHost] {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
+        return Self.parse(try String(contentsOf: fileURL, encoding: .utf8))
+    }
+
+    /// Reescribe `termhub.conf` y, si falta, agrega el `Include` al inicio de
+    /// `~/.ssh/config` dejando antes una copia `config.bak-<fecha>`.
+    public func save(_ hosts: [ManagedHost], now: Date = Date()) throws {
+        for host in hosts { try host.validate() }
+        let fm = FileManager.default
+        try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try write(Self.render(hosts), to: fileURL)
+
+        // ~/.ssh/config puede ser un symlink (dotfiles): se escribe en su destino.
+        let config = configURL.resolvingSymlinksInPath()
+        let current = fm.fileExists(atPath: config.path) ? try String(contentsOf: config, encoding: .utf8) : ""
+        guard let updated = Self.addingInclude(to: current) else { return }
+        if fm.fileExists(atPath: config.path) {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMddHHmmss"
+            let backup = config.deletingLastPathComponent()
+                .appendingPathComponent("config.bak-\(formatter.string(from: now))")
+            if !fm.fileExists(atPath: backup.path) { try fm.copyItem(at: config, to: backup) }
+        }
+        try write(updated, to: config)
+    }
+
+    private func write(_ text: String, to url: URL) throws {
+        try Data(text.utf8).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    static func render(_ hosts: [ManagedHost]) -> String {
+        ([header] + hosts.map(\.block)).joined(separator: "\n\n") + "\n"
+    }
+
+    /// Lee solo el formato que escribe `render`.
+    static func parse(_ text: String) -> [ManagedHost] {
+        var hosts: [ManagedHost] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard parts.count == 2, !parts[0].hasPrefix("#") else { continue }
+            let (key, value) = (parts[0].lowercased(), parts[1])
+            if key == "host" {
+                hosts.append(ManagedHost(alias: value, hostName: "", useBitwardenAgent: false))
+                continue
+            }
+            guard !hosts.isEmpty else { continue }
+            switch key {
+            case "hostname": hosts[hosts.count - 1].hostName = value
+            case "user": hosts[hosts.count - 1].user = value
+            case "port": hosts[hosts.count - 1].port = Int(value)
+            case "identityagent": hosts[hosts.count - 1].useBitwardenAgent = value == ManagedHost.bitwardenAgent
+            default: break
+            }
+        }
+        return hosts
+    }
+
+    /// `nil` si `config` ya incluye `termhub.conf`. El `Include` va al inicio:
+    /// fuera de cualquier bloque `Host`, para que aplique a todos.
+    static func addingInclude(to config: String) -> String? {
+        let included = config.split(whereSeparator: \.isNewline).contains { line in
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            return parts.first?.lowercased() == "include"
+                && parts.dropFirst().contains { $0 == fileName || $0.hasSuffix("/.ssh/\(fileName)") }
+        }
+        return included ? nil : "Include \(fileName)\n\n" + config
+    }
+}
