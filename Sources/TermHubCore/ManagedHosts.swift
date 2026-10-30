@@ -68,6 +68,8 @@ public struct ManagedHostsFile: Sendable {
     public var fileURL: URL { sshDirectory.appendingPathComponent(Self.fileName) }
     var configURL: URL { sshDirectory.appendingPathComponent("config") }
     var backupURL: URL { sshDirectory.appendingPathComponent("\(Self.fileName).bak") }
+    /// Copia única del archivo tal como estaba antes de migrar a la BD.
+    var premigrationURL: URL { sshDirectory.appendingPathComponent("\(Self.fileName).premigration") }
 
     public func load() throws -> [ManagedHost] {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
@@ -80,11 +82,14 @@ public struct ManagedHostsFile: Sendable {
         for host in hosts { try host.validate() }
         let fm = FileManager.default
         try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        // Una sola copia rotativa: si algo sale mal, la versión anterior sigue a mano.
-        if let previous = try? Data(contentsOf: fileURL) {
-            try write(previous, to: backupURL)
+        let rendered = Data(Self.render(hosts).utf8)
+        let previous = try? Data(contentsOf: fileURL)
+        // Sin cambios no se reescribe: así `.bak` no se pisa con una copia idéntica.
+        if previous != rendered {
+            // Una sola copia rotativa: si algo sale mal, la versión anterior sigue a mano.
+            if let previous { try write(previous, to: backupURL) }
+            try write(rendered, to: fileURL)
         }
-        try write(Self.render(hosts), to: fileURL)
 
         // ~/.ssh/config puede ser un symlink (dotfiles): se escribe en su destino.
         let config = configURL.resolvingSymlinksInPath()

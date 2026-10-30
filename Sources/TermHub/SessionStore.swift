@@ -113,6 +113,9 @@ final class SessionStore: ObservableObject {
     private let database: TermHubDatabase?
     private static let databaseUnavailable = "La base de datos de TermHub no está disponible; no se guardan cambios."
 
+    /// `managedHosts` refleja la BD. Si la última lectura falló, no se exporta:
+    /// una lista vacía o vieja vaciaría termhub.conf.
+    private var isSnapshotCurrent = false
     private var reloadGeneration = 0
 
     init() {
@@ -133,7 +136,7 @@ final class SessionStore: ObservableObject {
         lastError = message
         refreshFromDatabase()
         // Autorreparación: regenera termhub.conf, pero sin tocar ~/.ssh si nunca se usó.
-        if database != nil, !managedHosts.isEmpty || FileManager.default.fileExists(atPath: managedFile.fileURL.path) {
+        if isSnapshotCurrent, !managedHosts.isEmpty || FileManager.default.fileExists(atPath: managedFile.fileURL.path) {
             exportManagedHosts()
         }
         reloadHosts()
@@ -255,13 +258,16 @@ final class SessionStore: ObservableObject {
         guard let database else { return }
         do {
             (library, managedHosts) = try database.snapshot()
+            isSnapshotCurrent = true
         } catch {
+            isSnapshotCurrent = false
             lastError = "No se pudo leer la base de datos de TermHub: \(error.localizedDescription)"
         }
     }
 
     /// `termhub.conf` es una exportación de la BD para que `ssh <alias>` funcione fuera de la app.
     private func exportManagedHosts() {
+        guard isSnapshotCurrent else { return }
         do {
             try managedFile.save(managedHosts)
         } catch {

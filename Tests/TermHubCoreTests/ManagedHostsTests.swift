@@ -59,6 +59,18 @@ import Testing
         #expect(mode == 0o600)
     }
 
+    @Test func identicalSaveKeepsBackup() throws {
+        let dir = try makeSSHDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = ManagedHostsFile(sshDirectory: dir)
+        try file.save([ManagedHost(alias: "a", hostName: "h")])
+        try file.save([ManagedHost(alias: "b", hostName: "h")])
+        let backup = try String(contentsOf: file.backupURL, encoding: .utf8)
+
+        try file.save([ManagedHost(alias: "b", hostName: "h")])
+        #expect(try String(contentsOf: file.backupURL, encoding: .utf8) == backup)
+    }
+
     @Test func recognizesExistingInclude() {
         #expect(ManagedHostsFile.addingInclude(to: "Include ~/.colima/ssh_config termhub.conf\n") == nil)
         #expect(ManagedHostsFile.addingInclude(to: "include /Users/x/.ssh/termhub.conf\n") == nil)

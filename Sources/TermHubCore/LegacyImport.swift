@@ -24,8 +24,15 @@ public enum LegacyImport {
         if alreadyDone { return Outcome(ran: false) }
 
         let (library, quarantined) = try Library.loadOrQuarantine(from: libraryURL, now: now)
-        let hosts = try ManagedHostsFile(sshDirectory: sshDirectory).load()
+        let file = ManagedHostsFile(sshDirectory: sshDirectory)
+        let hosts = try file.load()
         for host in hosts { try host.validate() }
+        // A partir de aquí termhub.conf se regenera desde la BD: lo que `parse` no
+        // entiende (opciones agregadas a mano) solo sobrevive en esta copia.
+        if FileManager.default.fileExists(atPath: file.fileURL.path),
+           !FileManager.default.fileExists(atPath: file.premigrationURL.path) {
+            try FileManager.default.copyItem(at: file.fileURL, to: file.premigrationURL)
+        }
 
         try database.writer.write { db in
             for group in library.groups {
