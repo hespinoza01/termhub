@@ -10,7 +10,7 @@ struct HostsView: View {
     /// Al crear un grupo desde el menú de un host, se le asigna ese host.
     @State private var pendingGroupAlias: String?
     /// Hoja del editor abierta: `.some(nil)` = host nuevo.
-    @State private var editing: ManagedHost??
+    @State private var editing: HostEditorMode?
     @State private var deletingAlias: String?
 
     private let columns = [GridItem(.adaptive(minimum: 260), spacing: 12)]
@@ -39,7 +39,7 @@ struct HostsView: View {
             Button("Cancelar", role: .cancel) { pendingGroupAlias = nil }
         }
         .sheet(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
-            HostEditorView(original: editing ?? nil)
+            if let editing { HostEditorView(mode: editing) }
         }
         .confirmationDialog(
             "¿Eliminar \(deletingAlias ?? "")?",
@@ -77,7 +77,7 @@ struct HostsView: View {
 
     private var actionsRow: some View {
         HStack(spacing: 10) {
-            Button { editing = .some(nil) } label: { Label("Nuevo host", systemImage: "plus") }
+            Button { editing = .new } label: { Label("Nuevo host", systemImage: "plus") }
             Button { pendingGroupAlias = nil; creatingGroup = true } label: {
                 Label("Nuevo grupo", systemImage: "folder.badge.plus")
             }
@@ -161,8 +161,10 @@ struct HostsView: View {
             NSPasteboard.general.setString(host.alias, forType: .string)
         }
         if let managed = store.managedHost(host.alias) {
-            Button("Editar…") { editing = .some(managed) }
+            Button("Editar…") { editing = .edit(managed) }
             Button("Eliminar…", role: .destructive) { deletingAlias = host.alias }
+        } else {
+            Button("Importar a TermHub…") { editing = .importing(host) }
         }
         Divider()
         Menu("Grupo") {

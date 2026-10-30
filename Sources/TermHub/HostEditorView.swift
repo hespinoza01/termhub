@@ -1,11 +1,27 @@
 import SwiftUI
 import TermHubCore
 
-/// Formulario de un host de `~/.ssh/termhub.conf`. `original` nil = host nuevo.
+/// Qué abre el formulario de host.
+enum HostEditorMode {
+    case new
+    case edit(ManagedHost)
+    /// Copia a la BD un host de `~/.ssh/config`, que queda sin tocar.
+    case importing(SSHHost)
+
+    var original: ManagedHost? {
+        if case .edit(let host) = self { host } else { nil }
+    }
+
+    var importedAlias: String? {
+        if case .importing(let host) = self { host.alias } else { nil }
+    }
+}
+
+/// Formulario de un host de la BD de TermHub (exportado a `~/.ssh/termhub.conf`).
 struct HostEditorView: View {
     @EnvironmentObject private var store: SessionStore
     @Environment(\.dismiss) private var dismiss
-    let original: ManagedHost?
+    let mode: HostEditorMode
 
     @State private var alias = ""
     @State private var hostName = ""
@@ -16,7 +32,7 @@ struct HostEditorView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(original == nil ? "Nuevo host" : "Editar host").font(.title3.weight(.semibold))
+            Text(title).font(.title3.weight(.semibold))
             Form {
                 TextField("Alias", text: $alias, prompt: Text("pcsnu-core"))
                 TextField("Host / IP", text: $hostName, prompt: Text("100.92.118.7"))
@@ -25,9 +41,10 @@ struct HostEditorView: View {
                 Toggle("Usar agente SSH de Bitwarden", isOn: $useBitwardenAgent)
             }
             .formStyle(.grouped)
-            Text("Se guarda en ~/.ssh/termhub.conf, incluido desde ~/.ssh/config.")
+            Text(note)
                 .font(.caption)
                 .foregroundStyle(Theme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red)
             }
@@ -45,13 +62,38 @@ struct HostEditorView: View {
         .onAppear(perform: load)
     }
 
+    private var title: String {
+        switch mode {
+        case .new: "Nuevo host"
+        case .edit: "Editar host"
+        case .importing: "Importar a TermHub"
+        }
+    }
+
+    private var note: String {
+        if mode.importedAlias != nil {
+            return "Se guarda en TermHub y se exporta a ~/.ssh/termhub.conf. El bloque original de "
+                + "~/.ssh/config no se toca, pero deja de usarse: el Include de termhub.conf va primero."
+        }
+        return "Se guarda en TermHub y se exporta a ~/.ssh/termhub.conf, incluido desde ~/.ssh/config."
+    }
+
     private func load() {
-        guard let original else { return }
-        alias = original.alias
-        hostName = original.hostName
-        user = original.user ?? ""
-        port = original.port.map(String.init) ?? ""
-        useBitwardenAgent = original.useBitwardenAgent
+        switch mode {
+        case .new:
+            break
+        case .edit(let original):
+            alias = original.alias
+            hostName = original.hostName
+            user = original.user ?? ""
+            port = original.port.map(String.init) ?? ""
+            useBitwardenAgent = original.useBitwardenAgent
+        case .importing(let host):
+            alias = host.alias
+            hostName = host.hostName ?? host.alias
+            user = host.user ?? ""
+            port = host.port.map(String.init) ?? ""
+        }
     }
 
     private func save() {
@@ -68,7 +110,7 @@ struct HostEditorView: View {
             port: Int(trimmedPort),
             useBitwardenAgent: useBitwardenAgent
         )
-        if let message = store.saveHost(host, replacing: original?.alias) {
+        if let message = store.saveHost(host, replacing: mode.original?.alias, importing: mode.importedAlias) {
             error = message
         } else {
             dismiss()

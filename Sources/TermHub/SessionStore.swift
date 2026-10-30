@@ -176,8 +176,9 @@ final class SessionStore: ObservableObject {
         managedHosts.first { $0.alias == alias }
     }
 
-    /// Crea o reemplaza (`originalAlias`) un host de la BD. Devuelve el error a mostrar.
-    func saveHost(_ host: ManagedHost, replacing originalAlias: String?) -> String? {
+    /// Crea o reemplaza (`originalAlias`) un host de la BD. Con `importedAlias`, ese host
+    /// de `~/.ssh/config` puede repetirse: termhub.conf lo tapa. Devuelve el error a mostrar.
+    func saveHost(_ host: ManagedHost, replacing originalAlias: String?, importing importedAlias: String? = nil) -> String? {
         do { try host.validate() } catch {
             return switch error as? ManagedHost.Invalid {
             case .alias: "Alias inválido: solo letras, números, punto, guion y guion bajo."
@@ -187,7 +188,8 @@ final class SessionStore: ObservableObject {
             case nil: error.localizedDescription
             }
         }
-        let external = Set(hosts.map(\.alias)).subtracting(managedHosts.map(\.alias))
+        var external = Set(hosts.map(\.alias)).subtracting(managedHosts.map(\.alias))
+        if let importedAlias { external.remove(importedAlias) }
         if let message = writeDatabase({
             try $0.upsertHost(host, replacing: originalAlias, externalAliases: external)
         }) { return message }
