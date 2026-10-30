@@ -68,7 +68,7 @@ enum HomeSection: String, CaseIterable, Identifiable {
 @MainActor
 final class SessionStore: ObservableObject {
     @Published private(set) var hosts: [SSHHost] = []
-    /// Hosts de `~/.ssh/termhub.conf`: los únicos que la app puede editar o borrar.
+    /// Hosts de la BD (exportados a `~/.ssh/termhub.conf`): los únicos que la app puede editar o borrar.
     @Published private(set) var managedHosts: [ManagedHost] = []
     @Published private(set) var library = Library()
     @Published private(set) var sessions: [TerminalSession] = []
@@ -105,52 +105,56 @@ final class SessionStore: ObservableObject {
 
     private let libraryURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/TermHub/library.json")
+    private let databaseURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/TermHub/termhub.sqlite")
 
-    /// Si library.json existe pero no se pudo leer ni apartar, no se escribe encima.
-    private var isLibraryWriteBlocked = false
+    /// Fuente de verdad de hosts, grupos y metadatos. `nil` si no abrió o la
+    /// migración falló: en ese caso no se escribe nada, para no perder datos.
+    private let database: TermHubDatabase?
+    private static let databaseUnavailable = "La base de datos de TermHub no está disponible; no se guardan cambios."
 
-    /// termhub.conf solo se reescribe después de leerlo bien: si no, guardar
-    /// borraría los hosts que no se pudieron cargar.
-    private var areManagedHostsLoaded = false
     private var reloadGeneration = 0
-    private static let managedWriteBlocked = "~/.ssh/termhub.conf no se pudo leer; no se guardan cambios para no perder hosts."
 
     init() {
+        var message: String?
         do {
-            let result = try Library.loadOrQuarantine(from: libraryURL)
-            library = result.library
-            if let moved = result.quarantinedTo {
-                lastError = "library.json estaba dañado; se guardó como \(moved.lastPathComponent) y se empezó vacío."
+            let opened = try TermHubDatabase.open(at: databaseURL)
+            let outcome = try LegacyImport.run(database: opened, libraryURL: libraryURL, sshDirectory: sshDirectory)
+            if let moved = outcome.quarantinedLibrary {
+                message = "library.json estaba dañado; se guardó como \(moved.lastPathComponent) y no se migró."
+            } else if let renameError = outcome.renameError {
+                message = "Datos migrados, pero no se pudo renombrar library.json: \(renameError)"
             }
+            database = opened
         } catch {
-            isLibraryWriteBlocked = true
-            lastError = "No se pudo leer library.json: \(error.localizedDescription). Los cambios de grupos no se guardarán."
+            database = nil
+            message = "No se pudo abrir o migrar la base de datos de TermHub: \(error.localizedDescription). No se guardarán cambios."
+        }
+        lastError = message
+        refreshFromDatabase()
+        // Autorreparación: regenera termhub.conf, pero sin tocar ~/.ssh si nunca se usó.
+        if database != nil, !managedHosts.isEmpty || FileManager.default.fileExists(atPath: managedFile.fileURL.path) {
+            exportManagedHosts()
         }
         reloadHosts()
     }
 
     // MARK: - Hosts
 
+    /// Lista visible: hosts de la BD más los de `~/.ssh/config` que no están en ella.
     func reloadHosts() {
-        let file = managedFile
+        let sshDirectory = sshDirectory
         reloadGeneration += 1
         let generation = reloadGeneration
         Task {
-            let (parsed, managed) = await Task.detached {
-                (SSHConfigParser.load(from: file.sshDirectory.appendingPathComponent("config"), sshDirectory: file.sshDirectory),
-                 Result { try file.load() })
+            let parsed = await Task.detached {
+                SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"), sshDirectory: sshDirectory)
             }.value
             // Una recarga vieja que termina tarde no pisa a una más nueva.
             guard generation == reloadGeneration else { return }
-            hosts = parsed.filter(\.isSafeAlias)
-            switch managed {
-            case .success(let list):
-                managedHosts = list
-                areManagedHostsLoaded = true
-            case .failure(let error):
-                areManagedHostsLoaded = false
-                lastError = "No se pudo leer ~/.ssh/termhub.conf: \(error.localizedDescription). No se guardarán cambios de hosts."
-            }
+            let own = Set(managedHosts.map(\.alias))
+            let ownHosts = managedHosts.map { SSHHost(alias: $0.alias, hostName: $0.hostName, user: $0.user, port: $0.port) }
+            hosts = (ownHosts + parsed.filter { !own.contains($0.alias) }).filter(\.isSafeAlias)
         }
     }
 
@@ -172,7 +176,7 @@ final class SessionStore: ObservableObject {
         managedHosts.first { $0.alias == alias }
     }
 
-    /// Crea o reemplaza (`originalAlias`) un host en `termhub.conf`. Devuelve el error a mostrar.
+    /// Crea o reemplaza (`originalAlias`) un host de la BD. Devuelve el error a mostrar.
     func saveHost(_ host: ManagedHost, replacing originalAlias: String?) -> String? {
         do { try host.validate() } catch {
             return switch error as? ManagedHost.Invalid {
@@ -183,44 +187,22 @@ final class SessionStore: ObservableObject {
             case nil: error.localizedDescription
             }
         }
-        guard areManagedHostsLoaded else { return Self.managedWriteBlocked }
-        if host.alias != originalAlias,
-           hosts.contains(where: { $0.alias == host.alias }) || managedHosts.contains(where: { $0.alias == host.alias }) {
-            return "Ya existe un host \(host.alias)."
-        }
-        var updated = managedHosts.filter { $0.alias != originalAlias }
-        updated.append(host)
-        do {
-            try managedFile.save(updated)
-        } catch {
-            return "No se pudo guardar ~/.ssh/termhub.conf: \(error.localizedDescription)"
-        }
-        if let originalAlias, originalAlias != host.alias, let meta = library.hosts[originalAlias] {
-            updateLibrary {
-                $0.hosts[originalAlias] = nil
-                $0.hosts[host.alias] = meta
-            }
-        }
-        managedHosts = updated
+        let external = Set(hosts.map(\.alias)).subtracting(managedHosts.map(\.alias))
+        if let message = writeDatabase({
+            try $0.upsertHost(host, replacing: originalAlias, externalAliases: external)
+        }) { return message }
+        exportManagedHosts()
         reloadHosts()
         return nil
     }
 
     func deleteHost(_ alias: String) {
-        guard areManagedHostsLoaded else {
-            lastError = Self.managedWriteBlocked
+        if let message = writeDatabase({ try $0.deleteHost(alias) }) {
+            lastError = message
             return
         }
-        let updated = managedHosts.filter { $0.alias != alias }
-        do {
-            try managedFile.save(updated)
-        } catch {
-            lastError = "No se pudo guardar ~/.ssh/termhub.conf: \(error.localizedDescription)"
-            return
-        }
-        if library.hosts[alias] != nil { updateLibrary { $0.hosts[alias] = nil } }
         if selectedHost == alias { selectedHost = nil }
-        managedHosts = updated
+        exportManagedHosts()
         reloadHosts()
     }
 
@@ -229,36 +211,60 @@ final class SessionStore: ObservableObject {
     func createGroup(named name: String) -> UUID? {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return nil }
-        let group = HostGroup(name: trimmed)
-        updateLibrary { $0.groups.append(group) }
-        return group.id
+        var created: HostGroup?
+        if let message = writeDatabase({ created = try $0.createGroup(named: trimmed) }) {
+            lastError = message
+        }
+        return created?.id
     }
 
     func deleteGroup(_ id: UUID) {
         if groupFilter == id { groupFilter = nil }
-        updateLibrary { $0.removeGroup(id) }
+        if let message = writeDatabase({ try $0.deleteGroup(id) }) { lastError = message }
     }
 
     func assign(_ alias: String, to groupID: UUID?) {
-        updateLibrary { $0.hosts[alias, default: HostMetadata()].groupID = groupID }
+        var metadata = library.metadata(for: alias)
+        metadata.groupID = groupID
+        if let message = writeDatabase({ try $0.setMetadata(metadata, for: alias) }) { lastError = message }
     }
 
     func setOS(_ os: HostOS?, for alias: String) {
-        updateLibrary { $0.hosts[alias, default: HostMetadata()].os = os }
+        var metadata = library.metadata(for: alias)
+        metadata.os = os
+        if let message = writeDatabase({ try $0.setMetadata(metadata, for: alias) }) { lastError = message }
     }
 
-    private func updateLibrary(_ change: (inout Library) -> Void) {
-        guard !isLibraryWriteBlocked else {
-            lastError = "library.json no se pudo leer al iniciar; no se guardan cambios para no perderlo."
-            return
-        }
-        var copy = library
-        change(&copy)
+    /// Ejecuta una escritura y recarga el estado desde la BD. Devuelve el error a mostrar.
+    private func writeDatabase(_ change: (TermHubDatabase) throws -> Void) -> String? {
+        guard let database else { return Self.databaseUnavailable }
         do {
-            try copy.save(to: libraryURL)
-            library = copy
+            try change(database)
+        } catch TermHubDatabase.Failure.duplicateAlias(let alias) {
+            return "Ya existe un host \(alias)."
         } catch {
-            lastError = "No se pudo guardar library.json: \(error.localizedDescription)"
+            return "No se pudo guardar en la base de datos: \(error.localizedDescription)"
+        }
+        refreshFromDatabase()
+        return nil
+    }
+
+    private func refreshFromDatabase() {
+        guard let database else { return }
+        do {
+            (library, managedHosts) = try database.snapshot()
+        } catch {
+            lastError = "No se pudo leer la base de datos de TermHub: \(error.localizedDescription)"
+        }
+    }
+
+    /// `termhub.conf` es una exportación de la BD para que `ssh <alias>` funcione fuera de la app.
+    private func exportManagedHosts() {
+        do {
+            try managedFile.save(managedHosts)
+        } catch {
+            lastError = "Se guardó en TermHub, pero no se pudo actualizar ~/.ssh/termhub.conf "
+                + "(\(error.localizedDescription)); ssh no verá el cambio hasta el próximo guardado."
         }
     }
 

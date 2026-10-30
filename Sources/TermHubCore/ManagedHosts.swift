@@ -1,7 +1,8 @@
 import Foundation
 
-/// Host creado desde TermHub. Vive en `~/.ssh/termhub.conf`, el único archivo de
-/// ssh que TermHub reescribe; `~/.ssh/config` solo recibe una línea `Include`.
+/// Host creado desde TermHub. Vive en la BD (`TermHubDatabase`) y se exporta a
+/// `~/.ssh/termhub.conf`, el único archivo de ssh que TermHub reescribe;
+/// `~/.ssh/config` solo recibe una línea `Include`.
 public struct ManagedHost: Equatable, Sendable {
     public var alias: String
     public var hostName: String
@@ -52,10 +53,11 @@ public struct ManagedHost: Equatable, Sendable {
     }
 }
 
-/// Lectura y escritura de `~/.ssh/termhub.conf` y su `Include` en `~/.ssh/config`.
+/// Exportación de `~/.ssh/termhub.conf` y su `Include` en `~/.ssh/config`.
+/// `load` solo lo usa la migración única (`LegacyImport`).
 public struct ManagedHostsFile: Sendable {
     public static let fileName = "termhub.conf"
-    static let header = "# Administrado por TermHub. Los cambios hechos a mano se pierden al guardar desde la app."
+    static let header = "# Generado por TermHub desde su base de datos; no editar: los cambios se pierden al guardar desde la app."
 
     public let sshDirectory: URL
 
@@ -63,7 +65,7 @@ public struct ManagedHostsFile: Sendable {
         self.sshDirectory = sshDirectory
     }
 
-    var fileURL: URL { sshDirectory.appendingPathComponent(Self.fileName) }
+    public var fileURL: URL { sshDirectory.appendingPathComponent(Self.fileName) }
     var configURL: URL { sshDirectory.appendingPathComponent("config") }
     var backupURL: URL { sshDirectory.appendingPathComponent("\(Self.fileName).bak") }
 
