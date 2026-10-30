@@ -123,11 +123,17 @@ final class SessionStore: ObservableObject {
         do {
             let opened = try TermHubDatabase.open(at: databaseURL)
             let outcome = try LegacyImport.run(database: opened, libraryURL: libraryURL, sshDirectory: sshDirectory)
+            var notes: [String] = []
             if let moved = outcome.quarantinedLibrary {
-                message = "library.json estaba dañado; se guardó como \(moved.lastPathComponent) y no se migró."
+                notes.append("library.json estaba dañado; se apartó como \(moved.lastPathComponent) y se empezó sin grupos.")
             } else if let renameError = outcome.renameError {
-                message = "Datos migrados, pero no se pudo renombrar library.json: \(renameError)"
+                notes.append("Datos migrados, pero no se pudo renombrar library.json: \(renameError)")
             }
+            if !outcome.skippedHosts.isEmpty {
+                notes.append("Hosts inválidos o repetidos no migrados (siguen en termhub.conf.premigration): "
+                    + outcome.skippedHosts.joined(separator: ", ") + ".")
+            }
+            message = notes.isEmpty ? nil : notes.joined(separator: " ")
             database = opened
         } catch {
             database = nil
@@ -261,19 +267,30 @@ final class SessionStore: ObservableObject {
             isSnapshotCurrent = true
         } catch {
             isSnapshotCurrent = false
-            lastError = "No se pudo leer la base de datos de TermHub: \(error.localizedDescription)"
+            lastError = "No se pudo leer la base de datos de TermHub (\(error.localizedDescription)); "
+                + "~/.ssh/termhub.conf no se actualizará hasta que se pueda leer."
         }
     }
 
     /// `termhub.conf` es una exportación de la BD para que `ssh <alias>` funcione fuera de la app.
     private func exportManagedHosts() {
         guard isSnapshotCurrent else { return }
+        let (valid, invalid) = ManagedHostsFile.exportable(managedHosts)
         do {
-            try managedFile.save(managedHosts)
+            try managedFile.save(valid)
         } catch {
-            lastError = "Se guardó en TermHub, pero no se pudo actualizar ~/.ssh/termhub.conf "
-                + "(\(error.localizedDescription)); ssh no verá el cambio hasta el próximo guardado."
+            appendError("Se guardó en TermHub, pero no se pudo actualizar ~/.ssh/termhub.conf "
+                + "(\(error.localizedDescription)); ssh no verá el cambio hasta el próximo guardado.")
+            return
         }
+        if !invalid.isEmpty {
+            appendError("Hosts con datos inválidos no exportados a ~/.ssh/termhub.conf: \(invalid.joined(separator: ", ")).")
+        }
+    }
+
+    /// Suma un aviso sin tapar uno pendiente (p. ej. el de la migración al arrancar).
+    private func appendError(_ message: String) {
+        lastError = lastError.map { "\($0) \(message)" } ?? message
     }
 
     // MARK: - Sesiones

@@ -106,6 +106,17 @@ public struct ManagedHostsFile: Sendable {
         try write(updated, to: config)
     }
 
+    /// Separa los hosts que se pueden escribir en ssh_config de los inválidos
+    /// (p. ej. filas escritas por otro cliente de la BD), para no frenar a todos.
+    public static func exportable(_ hosts: [ManagedHost]) -> (valid: [ManagedHost], invalidAliases: [String]) {
+        var valid: [ManagedHost] = []
+        var invalid: [String] = []
+        for host in hosts {
+            if (try? host.validate()) != nil { valid.append(host) } else { invalid.append(host.alias) }
+        }
+        return (valid, invalid)
+    }
+
     private func write(_ text: String, to url: URL) throws {
         try write(Data(text.utf8), to: url)
     }

@@ -71,6 +71,13 @@ import Testing
         #expect(try String(contentsOf: file.backupURL, encoding: .utf8) == backup)
     }
 
+    @Test func exportableSeparatesInvalidHosts() {
+        let good = ManagedHost(alias: "ok", hostName: "h")
+        let result = ManagedHostsFile.exportable([good, ManagedHost(alias: "bad", hostName: "h\nProxyCommand x")])
+        #expect(result.valid == [good])
+        #expect(result.invalidAliases == ["bad"])
+    }
+
     @Test func recognizesExistingInclude() {
         #expect(ManagedHostsFile.addingInclude(to: "Include ~/.colima/ssh_config termhub.conf\n") == nil)
         #expect(ManagedHostsFile.addingInclude(to: "include /Users/x/.ssh/termhub.conf\n") == nil)
