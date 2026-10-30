@@ -65,6 +65,7 @@ public struct ManagedHostsFile: Sendable {
 
     var fileURL: URL { sshDirectory.appendingPathComponent(Self.fileName) }
     var configURL: URL { sshDirectory.appendingPathComponent("config") }
+    var backupURL: URL { sshDirectory.appendingPathComponent("\(Self.fileName).bak") }
 
     public func load() throws -> [ManagedHost] {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
@@ -77,6 +78,10 @@ public struct ManagedHostsFile: Sendable {
         for host in hosts { try host.validate() }
         let fm = FileManager.default
         try fm.createDirectory(at: sshDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Una sola copia rotativa: si algo sale mal, la versión anterior sigue a mano.
+        if let previous = try? Data(contentsOf: fileURL) {
+            try write(previous, to: backupURL)
+        }
         try write(Self.render(hosts), to: fileURL)
 
         // ~/.ssh/config puede ser un symlink (dotfiles): se escribe en su destino.
@@ -95,7 +100,11 @@ public struct ManagedHostsFile: Sendable {
     }
 
     private func write(_ text: String, to url: URL) throws {
-        try Data(text.utf8).write(to: url, options: .atomic)
+        try write(Data(text.utf8), to: url)
+    }
+
+    private func write(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 

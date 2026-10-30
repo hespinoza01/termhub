@@ -33,7 +33,8 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
     public func sshCommand(controlPath: String?) -> String? {
         guard isSafeAlias else { return nil }
         guard let controlPath, Self.isShellSafePath(controlPath) else { return "/usr/bin/ssh -- \(alias)" }
-        return "/usr/bin/ssh -o ControlMaster=auto -o ControlPath=\(controlPath) -- \(alias)"
+        // ControlPersist=no: el master muere con la pestaña aunque el config diga otra cosa.
+        return "/usr/bin/ssh -o ControlMaster=auto -o ControlPersist=no -o ControlPath=\(controlPath) -- \(alias)"
     }
 
     /// La ruta va sin comillas en un comando que interpreta el shell.

@@ -60,6 +60,22 @@ import Testing
         #expect(try Data(contentsOf: #require(result.quarantinedTo)) == Data("{ roto".utf8))
     }
 
+    @Test func quarantinesInSameSecondDoNotCollide() throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("library.json")
+        let now = Date(timeIntervalSince1970: 0)
+
+        try Data("{ uno".utf8).write(to: url)
+        let first = try Library.loadOrQuarantine(from: url, now: now).quarantinedTo
+        try Data("{ dos".utf8).write(to: url)
+        let second = try Library.loadOrQuarantine(from: url, now: now).quarantinedTo
+
+        #expect(second?.lastPathComponent == "library.json.corrupt-1970-01-01T00-00-00Z-2")
+        #expect(try Data(contentsOf: #require(first)) == Data("{ uno".utf8))
+        #expect(try Data(contentsOf: #require(second)) == Data("{ dos".utf8))
+    }
+
     @Test func validFileLoadsWithoutQuarantine() throws {
         let dir = try makeDir()
         defer { try? FileManager.default.removeItem(at: dir) }

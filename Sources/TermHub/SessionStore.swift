@@ -109,6 +109,12 @@ final class SessionStore: ObservableObject {
     /// Si library.json existe pero no se pudo leer ni apartar, no se escribe encima.
     private var isLibraryWriteBlocked = false
 
+    /// termhub.conf solo se reescribe después de leerlo bien: si no, guardar
+    /// borraría los hosts que no se pudieron cargar.
+    private var areManagedHostsLoaded = false
+    private var reloadGeneration = 0
+    private static let managedWriteBlocked = "~/.ssh/termhub.conf no se pudo leer; no se guardan cambios para no perder hosts."
+
     init() {
         do {
             let result = try Library.loadOrQuarantine(from: libraryURL)
@@ -127,13 +133,24 @@ final class SessionStore: ObservableObject {
 
     func reloadHosts() {
         let file = managedFile
+        reloadGeneration += 1
+        let generation = reloadGeneration
         Task {
             let (parsed, managed) = await Task.detached {
                 (SSHConfigParser.load(from: file.sshDirectory.appendingPathComponent("config"), sshDirectory: file.sshDirectory),
-                 (try? file.load()) ?? [])
+                 Result { try file.load() })
             }.value
+            // Una recarga vieja que termina tarde no pisa a una más nueva.
+            guard generation == reloadGeneration else { return }
             hosts = parsed.filter(\.isSafeAlias)
-            managedHosts = managed
+            switch managed {
+            case .success(let list):
+                managedHosts = list
+                areManagedHostsLoaded = true
+            case .failure(let error):
+                areManagedHostsLoaded = false
+                lastError = "No se pudo leer ~/.ssh/termhub.conf: \(error.localizedDescription). No se guardarán cambios de hosts."
+            }
         }
     }
 
@@ -166,7 +183,9 @@ final class SessionStore: ObservableObject {
             case nil: error.localizedDescription
             }
         }
-        if host.alias != originalAlias, hosts.contains(where: { $0.alias == host.alias }) {
+        guard areManagedHostsLoaded else { return Self.managedWriteBlocked }
+        if host.alias != originalAlias,
+           hosts.contains(where: { $0.alias == host.alias }) || managedHosts.contains(where: { $0.alias == host.alias }) {
             return "Ya existe un host \(host.alias)."
         }
         var updated = managedHosts.filter { $0.alias != originalAlias }
@@ -188,6 +207,10 @@ final class SessionStore: ObservableObject {
     }
 
     func deleteHost(_ alias: String) {
+        guard areManagedHostsLoaded else {
+            lastError = Self.managedWriteBlocked
+            return
+        }
         let updated = managedHosts.filter { $0.alias != alias }
         do {
             try managedFile.save(updated)

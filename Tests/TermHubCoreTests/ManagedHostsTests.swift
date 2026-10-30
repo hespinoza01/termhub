@@ -45,6 +45,20 @@ import Testing
         #expect(try String(contentsOf: dir.appendingPathComponent(backups[0]), encoding: .utf8) == original)
     }
 
+    @Test func backsUpPreviousManagedFile() throws {
+        let dir = try makeSSHDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = ManagedHostsFile(sshDirectory: dir)
+        try file.save([ManagedHost(alias: "a", hostName: "h")])
+        #expect(!FileManager.default.fileExists(atPath: file.backupURL.path))
+        let first = try String(contentsOf: file.fileURL, encoding: .utf8)
+
+        try file.save([ManagedHost(alias: "b", hostName: "h")])
+        #expect(try String(contentsOf: file.backupURL, encoding: .utf8) == first)
+        let mode = try FileManager.default.attributesOfItem(atPath: file.backupURL.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+    }
+
     @Test func recognizesExistingInclude() {
         #expect(ManagedHostsFile.addingInclude(to: "Include ~/.colima/ssh_config termhub.conf\n") == nil)
         #expect(ManagedHostsFile.addingInclude(to: "include /Users/x/.ssh/termhub.conf\n") == nil)
@@ -91,7 +105,7 @@ import Testing
     @Test func controlPathCommand() {
         let host = SSHHost(alias: "pcsnu-core")
         #expect(host.sshCommand(controlPath: "/Users/x/Library/Caches/TermHub/s/ab12")
-            == "/usr/bin/ssh -o ControlMaster=auto -o ControlPath=/Users/x/Library/Caches/TermHub/s/ab12 -- pcsnu-core")
+            == "/usr/bin/ssh -o ControlMaster=auto -o ControlPersist=no -o ControlPath=/Users/x/Library/Caches/TermHub/s/ab12 -- pcsnu-core")
         #expect(host.sshCommand(controlPath: "/Users/a b/s") == "/usr/bin/ssh -- pcsnu-core")
         #expect(host.sshCommand(controlPath: nil) == "/usr/bin/ssh -- pcsnu-core")
     }
