@@ -54,7 +54,21 @@ import Testing
         #expect(try String(contentsOf: file.premigrationURL, encoding: .utf8) == original)
     }
 
-    @Test func corruptLibraryIsKeptWhenManagedFileIsUnreadable() throws {
+    @Test func failedAttemptRefreshesPremigrationCopy() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+        let file = ManagedHostsFile(sshDirectory: fixture.sshDirectory)
+        try "vieja".write(to: file.premigrationURL, atomically: true, encoding: .utf8)
+        try file.save([ManagedHost(alias: "a", hostName: "h")])
+        let current = try String(contentsOf: file.fileURL, encoding: .utf8)
+
+        _ = try LegacyImport.run(database: TermHubDatabase.inMemory(), libraryURL: fixture.libraryURL,
+                                 sshDirectory: fixture.sshDirectory)
+        #expect(try String(contentsOf: file.premigrationURL, encoding: .utf8) == current)
+    }
+
+    @Test(.enabled(if: getuid() != 0, "root lee archivos con permisos 000"))
+    func corruptLibraryIsKeptWhenManagedFileIsUnreadable() throws {
         let fixture = try makeFixture()
         let file = ManagedHostsFile(sshDirectory: fixture.sshDirectory)
         defer {
@@ -93,18 +107,32 @@ import Testing
         let text = """
             Host ok
               HostName 10.0.0.1
+            Host tambien-externo
             Host sin-hostname
               User root
             Host ok
               HostName 10.0.0.2
             """
         try text.write(to: ManagedHostsFile(sshDirectory: fixture.sshDirectory).fileURL, atomically: true, encoding: .utf8)
+        try Library(hosts: [
+            "sin-hostname": HostMetadata(os: .debian),
+            "ok": HostMetadata(os: .ubuntu),
+            "externo": HostMetadata(os: .alpine),
+            "tambien-externo": HostMetadata(os: .redhat),
+        ]).save(to: fixture.libraryURL)
+        try "Host tambien-externo\n  HostName 10.0.0.9\n"
+            .write(to: fixture.sshDirectory.appendingPathComponent("config"), atomically: true, encoding: .utf8)
 
         let database = try TermHubDatabase.inMemory()
         let outcome = try LegacyImport.run(database: database, libraryURL: fixture.libraryURL,
                                            sshDirectory: fixture.sshDirectory)
-        #expect(outcome.skippedHosts == ["sin-hostname", "ok"])
-        #expect(try database.snapshot().hosts == [ManagedHost(alias: "ok", hostName: "10.0.0.1", useBitwardenAgent: false)])
+        #expect(outcome.skippedHosts == ["tambien-externo", "sin-hostname", "ok"])
+        let snapshot = try database.snapshot()
+        #expect(snapshot.hosts == [ManagedHost(alias: "ok", hostName: "10.0.0.1", useBitwardenAgent: false)])
+        // Se descartan los metadatos del host omitido que no existe en otro lado; los de
+        // ssh_config (aunque el bloque de termhub.conf fuera inválido) y del repetido válido quedan.
+        #expect(snapshot.library.hosts == ["ok": HostMetadata(os: .ubuntu), "externo": HostMetadata(os: .alpine),
+                                           "tambien-externo": HostMetadata(os: .redhat)])
     }
 
     @Test func secondRunIsNoOp() throws {
@@ -119,10 +147,14 @@ import Testing
                                           sshDirectory: fixture.sshDirectory)
 
         #expect(second.ran == false)
+        // La copia de respaldo es del primer arranque, no del archivo regenerado después.
+        #expect(try String(contentsOf: ManagedHostsFile(sshDirectory: fixture.sshDirectory).premigrationURL,
+                           encoding: .utf8).contains("Host a"))
         #expect(try database.snapshot().hosts.map(\.alias) == ["a"])
     }
 
-    @Test func unreadableManagedFileAbortsWithoutWriting() throws {
+    @Test(.enabled(if: getuid() != 0, "root lee archivos con permisos 000"))
+    func unreadableManagedFileAbortsWithoutWriting() throws {
         let fixture = try makeFixture()
         let file = ManagedHostsFile(sshDirectory: fixture.sshDirectory)
         defer {

@@ -52,11 +52,38 @@ import Testing
 
         let snapshot = try database.snapshot()
         #expect(snapshot.hosts.isEmpty)
+        // Sin keepMetadata, el grupo y SO se van con el host.
         #expect(snapshot.library.hosts["a"] == nil)
         let deletedAt = try database.writer.read { db in
             try String.fetchOne(db, sql: "SELECT deleted_at FROM host WHERE alias = 'a'")
         }
         #expect(deletedAt == TermHubDatabase.timestamp(now))
+    }
+
+    @Test func deleteCanKeepMetadataOfExternalAlias() throws {
+        let database = try TermHubDatabase.inMemory()
+        try database.upsertHost(ManagedHost(alias: "a", hostName: "h"), replacing: nil, externalAliases: [])
+        try database.setMetadata(HostMetadata(os: .debian), for: "a")
+        try database.deleteHost("a", keepMetadata: true)
+
+        let snapshot = try database.snapshot()
+        #expect(snapshot.hosts.isEmpty)
+        #expect(snapshot.library.hosts["a"] == HostMetadata(os: .debian))
+    }
+
+    @Test func setMetadataRejectsDeletedGroup() throws {
+        let database = try TermHubDatabase.inMemory()
+        let group = try database.createGroup(named: "g")
+        try database.deleteGroup(group.id)
+
+        #expect(throws: TermHubDatabase.Failure.unknownGroup(group.id)) {
+            try database.setMetadata(HostMetadata(groupID: group.id), for: "a")
+        }
+        let missing = UUID()
+        #expect(throws: TermHubDatabase.Failure.unknownGroup(missing)) {
+            try database.setMetadata(HostMetadata(groupID: missing), for: "a")
+        }
+        #expect(try database.snapshot().library.hosts["a"] == nil)
     }
 
     @Test func deleteGroupUnassignsHosts() throws {

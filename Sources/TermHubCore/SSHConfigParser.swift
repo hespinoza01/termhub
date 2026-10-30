@@ -43,9 +43,9 @@ public enum SSHConfigParser {
 
     /// Lee el archivo y sigue las directivas `Include` de nivel superior.
     /// Las rutas relativas se resuelven contra `sshDirectory`, como hace OpenSSH
-    /// con el config de usuario.
-    public static func load(from url: URL, sshDirectory: URL? = nil) -> [SSHHost] {
-        var visited = Set<String>()
+    /// con el config de usuario. Los archivos de `skipping` no se leen.
+    public static func load(from url: URL, sshDirectory: URL? = nil, skipping: [URL] = []) -> [SSHHost] {
+        var visited = Set(skipping.map { $0.resolvingSymlinksInPath().path })
         return load(from: url, sshDirectory: sshDirectory ?? url.deletingLastPathComponent(), visited: &visited)
     }
 

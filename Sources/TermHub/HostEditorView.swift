@@ -73,7 +73,8 @@ struct HostEditorView: View {
     private var note: String {
         if mode.importedAlias != nil {
             return "Se guarda en TermHub y se exporta a ~/.ssh/termhub.conf. El bloque original de "
-                + "~/.ssh/config no se toca, pero deja de usarse: el Include de termhub.conf va primero."
+                + "~/.ssh/config no se toca: como el Include de termhub.conf va primero, sus valores "
+                + "ganan, y las opciones que TermHub no maneja (IdentityFile, ProxyJump…) siguen saliendo del original."
         }
         return "Se guarda en TermHub y se exporta a ~/.ssh/termhub.conf, incluido desde ~/.ssh/config."
     }

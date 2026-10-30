@@ -30,21 +30,25 @@ public enum LegacyImport {
         let (library, isLibraryCorrupt) = try readLibrary(at: libraryURL)
         let file = ManagedHostsFile(sshDirectory: sshDirectory)
         let (hosts, skipped) = importable(try file.load())
-        // A partir de aquí termhub.conf se regenera desde la BD: lo que `parse` no
-        // entiende (opciones agregadas a mano) solo sobrevive en esta copia.
-        if FileManager.default.fileExists(atPath: file.fileURL.path),
-           !FileManager.default.fileExists(atPath: file.premigrationURL.path) {
-            try FileManager.default.copyItem(at: file.fileURL, to: file.premigrationURL)
-        }
+        // Metadatos de un host omitido quedarían colgados de un alias que no existe,
+        // salvo que ese alias también sea un host de ~/.ssh/config.
+        let external = SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"),
+                                            sshDirectory: sshDirectory, skipping: [file.fileURL])
+        let droppedAliases = Set(skipped).subtracting(hosts.map(\.alias)).subtracting(external.map(\.alias))
 
         let ran = try database.writer.write { db -> Bool in
             // Otra instancia pudo migrar entre la lectura de arriba y esta transacción.
             guard try TermHubDatabase.meta(db, doneKey) == nil else { return false }
+            // A partir de aquí termhub.conf se regenera desde la BD: lo que `parse` no
+            // entiende (opciones agregadas a mano) solo sobrevive en esta copia. Dentro
+            // de la transacción, para que cada intento fallido la refresque y una
+            // instancia que llega tarde no copie el archivo ya regenerado.
+            try copyForRollback(file)
             for group in library.groups {
                 try TermHubDatabase.insertGroup(db, group, now: now)
             }
             let groupIDs = Set(library.groups.map(\.id))
-            for (alias, var metadata) in library.hosts {
+            for (alias, var metadata) in library.hosts where !droppedAliases.contains(alias) {
                 // Un grupo que ya no existe no puede romper la llave foránea.
                 if let id = metadata.groupID, !groupIDs.contains(id) { metadata.groupID = nil }
                 try TermHubDatabase.setMetadata(db, metadata, for: alias, now: now)
@@ -61,21 +65,12 @@ public enum LegacyImport {
         // Solo después del commit: si la transacción falla, library.json queda intacto.
         // Corrupto o no, ya no se vuelve a leer: se aparta con un nombre que lo diga.
         if FileManager.default.fileExists(atPath: libraryURL.path) {
-            let directory = libraryURL.deletingLastPathComponent()
-            let name = libraryURL.lastPathComponent
             do {
                 if isLibraryCorrupt {
-                    let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
-                    var target = directory.appendingPathComponent("\(name).corrupt-\(stamp)")
-                    var suffix = 2
-                    while FileManager.default.fileExists(atPath: target.path) {
-                        target = directory.appendingPathComponent("\(name).corrupt-\(stamp)-\(suffix)")
-                        suffix += 1
-                    }
-                    try FileManager.default.moveItem(at: libraryURL, to: target)
-                    outcome.quarantinedLibrary = target
+                    outcome.quarantinedLibrary = try Library.quarantine(libraryURL, now: now)
                 } else {
-                    let target = directory.appendingPathComponent("\(name).migrated")
+                    let target = libraryURL.deletingLastPathComponent()
+                        .appendingPathComponent("\(libraryURL.lastPathComponent).migrated")
                     if FileManager.default.fileExists(atPath: target.path) {
                         try FileManager.default.removeItem(at: target)
                     }
@@ -86,6 +81,22 @@ public enum LegacyImport {
             }
         }
         return outcome
+    }
+
+    /// Copia `termhub.conf` (con sus permisos) a `.premigration`, reemplazando la de un intento anterior.
+    static func copyForRollback(_ file: ManagedHostsFile) throws {
+        guard FileManager.default.fileExists(atPath: file.fileURL.path) else { return }
+        // Copia nueva primero y reemplazo después: si falla, la copia anterior sigue ahí.
+        let staging = file.premigrationURL.appendingPathExtension("tmp")
+        if FileManager.default.fileExists(atPath: staging.path) {
+            try FileManager.default.removeItem(at: staging)
+        }
+        try FileManager.default.copyItem(at: file.fileURL, to: staging)
+        if FileManager.default.fileExists(atPath: file.premigrationURL.path) {
+            _ = try FileManager.default.replaceItemAt(file.premigrationURL, withItemAt: staging)
+        } else {
+            try FileManager.default.moveItem(at: staging, to: file.premigrationURL)
+        }
     }
 
     /// Lanza si el archivo existe pero no se puede leer; un JSON corrupto no lanza.

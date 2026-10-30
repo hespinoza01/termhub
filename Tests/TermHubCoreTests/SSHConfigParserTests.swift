@@ -76,6 +76,18 @@ import Testing
         #expect(Set(hosts.map(\.alias)) == ["main", "one", "two"])
     }
 
+    @Test func loadSkipsGivenFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try "Include termhub.conf\nHost web\n".write(to: dir.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+        try "Host web\nHost db\n".write(to: dir.appendingPathComponent("termhub.conf"), atomically: true, encoding: .utf8)
+
+        let hosts = SSHConfigParser.load(from: dir.appendingPathComponent("config"), sshDirectory: dir,
+                                         skipping: [dir.appendingPathComponent("termhub.conf")])
+        #expect(hosts.map(\.alias) == ["web"])
+    }
+
     @Test func loadIgnoresNonRegularFiles() {
         #expect(SSHConfigParser.load(from: URL(fileURLWithPath: "/dev/zero")).isEmpty)
     }

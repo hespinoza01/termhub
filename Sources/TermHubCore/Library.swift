@@ -66,18 +66,23 @@ public struct Library: Codable, Equatable, Sendable {
         do {
             return (try JSONDecoder().decode(Library.self, from: data), nil)
         } catch {
-            let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
-            let base = "\(url.lastPathComponent).corrupt-\(stamp)"
-            var target = url.deletingLastPathComponent().appendingPathComponent(base)
-            // Dos cuarentenas en el mismo segundo no deben chocar.
-            var suffix = 2
-            while FileManager.default.fileExists(atPath: target.path) {
-                target = url.deletingLastPathComponent().appendingPathComponent("\(base)-\(suffix)")
-                suffix += 1
-            }
-            try FileManager.default.moveItem(at: url, to: target)
-            return (Library(), target)
+            return (Library(), try quarantine(url, now: now))
         }
+    }
+
+    /// Aparta un archivo ilegible como `<nombre>.corrupt-<fecha>[-N]` y devuelve el destino.
+    public static func quarantine(_ url: URL, now: Date = Date()) throws -> URL {
+        let stamp = ISO8601DateFormatter().string(from: now).replacingOccurrences(of: ":", with: "-")
+        let base = "\(url.lastPathComponent).corrupt-\(stamp)"
+        var target = url.deletingLastPathComponent().appendingPathComponent(base)
+        // Dos cuarentenas en el mismo segundo no deben chocar.
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = url.deletingLastPathComponent().appendingPathComponent("\(base)-\(suffix)")
+            suffix += 1
+        }
+        try FileManager.default.moveItem(at: url, to: target)
+        return target
     }
 
     public func save(to url: URL) throws {

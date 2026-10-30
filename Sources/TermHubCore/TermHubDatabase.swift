@@ -10,6 +10,8 @@ public final class TermHubDatabase: Sendable {
     public enum Failure: Error, Equatable {
         /// El alias ya lo usa otro host vivo de la BD o un host de `~/.ssh/config`.
         case duplicateAlias(String)
+        /// El grupo no existe o ya se borró.
+        case unknownGroup(UUID)
     }
 
     let writer: any DatabaseWriter
@@ -156,14 +158,18 @@ public final class TermHubDatabase: Sendable {
         }
     }
 
-    /// Borrado lógico: la fila queda con `deleted_at` para el sync futuro.
-    public func deleteHost(_ alias: String, now: Date = Date()) throws {
+    /// Borrado lógico: la fila queda con `deleted_at` para el sync futuro. Los
+    /// metadatos se borran salvo con `keepMetadata` (el alias sigue en `~/.ssh/config`
+    /// y vuelve a la lista con su grupo y SO).
+    public func deleteHost(_ alias: String, keepMetadata: Bool = false, now: Date = Date()) throws {
         try writer.write { db in
             let stamp = Self.timestamp(now)
             try db.execute(sql: """
                 UPDATE host SET deleted_at = ?, updated_at = ? WHERE alias = ? AND deleted_at IS NULL
                 """, arguments: [stamp, stamp, alias])
-            try db.execute(sql: "DELETE FROM host_metadata WHERE alias = ?", arguments: [alias])
+            if !keepMetadata {
+                try db.execute(sql: "DELETE FROM host_metadata WHERE alias = ?", arguments: [alias])
+            }
         }
     }
 
@@ -212,6 +218,12 @@ public final class TermHubDatabase: Sendable {
         guard metadata != HostMetadata() else {
             try db.execute(sql: "DELETE FROM host_metadata WHERE alias = ?", arguments: [alias])
             return
+        }
+        if let groupID = metadata.groupID {
+            let live = try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM host_group WHERE id = ? AND deleted_at IS NULL)
+                """, arguments: [groupID.uuidString.lowercased()]) ?? false
+            if !live { throw Failure.unknownGroup(groupID) }
         }
         try db.execute(sql: """
             INSERT INTO host_metadata (alias, group_id, os, updated_at) VALUES (?, ?, ?, ?)

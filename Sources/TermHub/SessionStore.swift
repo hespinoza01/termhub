@@ -197,7 +197,7 @@ final class SessionStore: ObservableObject {
             case nil: error.localizedDescription
             }
         }
-        var external = Set(hosts.map(\.alias)).subtracting(managedHosts.map(\.alias))
+        var external = externalAliases()
         if let importedAlias { external.remove(importedAlias) }
         if let message = writeDatabase({
             try $0.upsertHost(host, replacing: originalAlias, externalAliases: external)
@@ -208,13 +208,22 @@ final class SessionStore: ObservableObject {
     }
 
     func deleteHost(_ alias: String) {
-        if let message = writeDatabase({ try $0.deleteHost(alias) }) {
+        let keepMetadata = externalAliases().contains(alias)
+        if let message = writeDatabase({ try $0.deleteHost(alias, keepMetadata: keepMetadata) }) {
             lastError = message
             return
         }
         if selectedHost == alias { selectedHost = nil }
         exportManagedHosts()
         reloadHosts()
+    }
+
+    /// Alias de `~/.ssh/config` leídos ahora, no de `hosts`, que se recarga en segundo plano
+    /// y puede ir atrasado. Sin termhub.conf: incluye los que la BD tapa con el mismo alias.
+    private func externalAliases() -> Set<String> {
+        let parsed = SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"),
+                                          sshDirectory: sshDirectory, skipping: [managedFile.fileURL])
+        return Set(parsed.map(\.alias))
     }
 
     // MARK: - Biblioteca
@@ -253,6 +262,9 @@ final class SessionStore: ObservableObject {
             try change(database)
         } catch TermHubDatabase.Failure.duplicateAlias(let alias) {
             return "Ya existe un host \(alias)."
+        } catch TermHubDatabase.Failure.unknownGroup {
+            refreshFromDatabase()
+            return "Ese grupo ya no existe."
         } catch {
             return "No se pudo guardar en la base de datos: \(error.localizedDescription)"
         }
