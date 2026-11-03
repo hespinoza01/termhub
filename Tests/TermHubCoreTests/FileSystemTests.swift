@@ -101,76 +101,98 @@ import Testing
     }
 }
 
-@Suite struct SFTPListingTests {
-    private let now = ISO8601DateFormatter().date(from: "2026-11-03T12:00:00Z")!
-
-    @Test func parsesListingWithSpacesSymlinksAndUTF8() {
-        let lines = [
-            "sftp> ls -la \"/tmp/th test\"",
-            "drwxr-xr-x    ? root     root         4096 Nov  3 13:49 /tmp/th test/.",
-            "drwxrwxrwt    ? root     root        69632 Nov  3 13:49 /tmp/th test/..",
-            "-rw-r-----    ? root     root            5 Nov  3 13:49 /tmp/th test/a b.txt",
-            "lrwxrwxrwx    ? root     root            4 Nov  3 13:49 /tmp/th test/dirlink",
-            "-rw-r--r--    ? root     root            0 Nov  3 13:52 /tmp/th test/sp  two",
-            "-rw-r--r--    ? root     root            3 Nov  3 13:49 /tmp/th test/ñandú.txt",
-            "drwxr-xr-x    ? otelcol-agent otelcol-agent     4096 Aug 21 11:25 /tmp/th test/otel",
-            "-rw-r--r--    ? root     root            0 Jan  1  2024 /tmp/th test/viejo.txt",
-            "basura sin formato",
-        ]
-        let entries = RemoteFileSystem.parseListing(lines, directory: "/tmp/th test")
-        #expect(entries.map(\.name) == ["a b.txt", "dirlink", "sp  two", "ñandú.txt", "otel", "viejo.txt"])
-        #expect(entries[0].path == "/tmp/th test/a b.txt")
-        #expect(entries[0].permissions == 0o640 && entries[0].size == 5 && entries[0].kind == .file)
-        #expect(entries[1].isSymlink && entries[1].kind == .other)
-        #expect(entries[4].kind == .directory)
+@Suite struct RemoteListingTests {
+    @Test func parsesGNUAndBSDStatWithSymlinks() {
+        let output = """
+            regular file|9|1793735740|640|a b.txt
+            directory|4096|1793735535|755|d [1]
+            symbolic link|4|1793735368|777|dirlink
+            symbolic link|7|1793735368|777|filelink
+            regular empty file|0|1793735535|644|sp  two
+            regular file|3|1793735368|644|ñandú.txt
+            regular file|2|1793735368|644|pipe|en|nombre
+            Directory|64|1704153600|755|bsd-dir
+            Regular File|10|1704153600|4755|bsd-file
+            fifo|0|1704153600|644|cola
+            basura sin formato
+            --
+            dirlink
+            """
+        let entries = RemoteFileSystem.parseListing(output, directory: "/tmp/th test")
+        #expect(entries.map(\.name) == ["a b.txt", "d [1]", "dirlink", "filelink", "sp  two", "ñandú.txt",
+                                         "pipe|en|nombre", "bsd-dir", "bsd-file", "cola"])
+        let byName = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0) })
+        #expect(byName["a b.txt"]?.path == "/tmp/th test/a b.txt")
+        #expect(byName["a b.txt"]?.permissions == 0o640 && byName["a b.txt"]?.size == 9)
+        #expect(byName["a b.txt"]?.modified == Date(timeIntervalSince1970: 1_793_735_740))
+        #expect(byName["dirlink"]?.kind == .directory && byName["dirlink"]?.isSymlink == true)
+        #expect(byName["filelink"]?.kind == .file && byName["filelink"]?.isSymlink == true)
+        #expect(byName["bsd-dir"]?.kind == .directory)
+        #expect(byName["bsd-file"]?.permissions == 0o4755)
+        #expect(byName["cola"]?.kind == .other)
     }
 
-    @Test func parsesRootListing() {
-        let entries = RemoteFileSystem.parseListing(["drwxr-xr-x    ? root root 4096 Oct 28 00:53 /etc"], directory: "/")
-        #expect(entries.map(\.path) == ["/etc"])
+    @Test func listingAtRootAndEmpty() {
+        #expect(RemoteFileSystem.parseListing("directory|4096|0|755|etc\n--\n", directory: "/").map(\.path) == ["/etc"])
+        #expect(RemoteFileSystem.parseListing("--\n", directory: "/x").isEmpty)
+        #expect(RemoteFileSystem.parseListing("", directory: "/x").isEmpty)
     }
 
-    @Test func parsesDatesWithAndWithoutYear() throws {
-        let recent = try #require(RemoteFileSystem.parseDate(month: "Nov", day: "3", timeOrYear: "13:49", now: now))
-        #expect(Calendar.current.component(.year, from: recent) == 2026)
-        // "Dec 20" sin año, visto en noviembre: es del año pasado.
-        let lastYear = try #require(RemoteFileSystem.parseDate(month: "Dec", day: "20", timeOrYear: "10:00", now: now))
-        #expect(Calendar.current.component(.year, from: lastYear) == 2025)
-        let old = try #require(RemoteFileSystem.parseDate(month: "Jan", day: "1", timeOrYear: "2024", now: now))
-        #expect(Calendar.current.component(.year, from: old) == 2024)
-        #expect(RemoteFileSystem.parseDate(month: "Foo", day: "1", timeOrYear: "2024", now: now) == nil)
+    @Test func rejectsControlCharacters() {
+        // Un nombre remoto con salto de línea no debe llegar a un comando.
+        #expect(!RemoteFileSystem.isCommandSafe("/tmp/a\n; rm -rf ~"))
+        #expect(!RemoteFileSystem.isCommandSafe("/tmp/a\rb"))
+        #expect(!RemoteFileSystem.isCommandSafe("/tmp/a\u{0}b"))
+        #expect(!RemoteFileSystem.isCommandSafe("/tmp/\u{1B}[31m"))
+        #expect(RemoteFileSystem.isCommandSafe("/tmp/ñandú q\"uo*te $(x) `y`"))
     }
 
-    @Test func parsesPermissionsWithSpecialBits() {
-        #expect(RemoteFileSystem.parsePermissions("-rwxr-xr-x") == 0o755)
-        #expect(RemoteFileSystem.parsePermissions("-rwsr-xr-x") == 0o4755)
-        #expect(RemoteFileSystem.parsePermissions("drwxrwxrwt") == 0o1777)
-        #expect(RemoteFileSystem.parsePermissions("-rw-r-S---") == 0o2640)
-        #expect(RemoteFileSystem.parsePermissions("-rw?") == nil)
-    }
+    /// Los scripts se ejecutan con `/bin/sh` local contra un directorio temporal: la misma
+    /// sintaxis que verá el servidor.
+    @Test func scriptsRunUnderPOSIXShell() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rfs \(UUID().uuidString)")
+            .resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("it's \"x\" $y.txt")
+        try Data("hola".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try FileManager.default.createSymbolicLink(atPath: dir.appendingPathComponent("link").path, withDestinationPath: "sub")
 
-    @Test func statDistinguishesFileAndDirectory() {
-        let file = ["-rw-r--r--    ? root root 11 Oct 23  2025 /etc/hostname"]
-        #expect(RemoteFileSystem.statEntry(file, path: "/etc/hostname")?.kind == .file)
-        let dir = ["drwxr-xr-x    ? root root 4096 Oct 28 00:53 /etc/./.",
-                   "drwxr-xr-x    ? root root 4096 Oct 28 00:53 /etc/.",
-                   "-rw-r--r--    ? root root 11 Oct 23  2025 /etc/hostname"]
-        #expect(RemoteFileSystem.statEntry(dir, path: "/etc")?.kind == .directory)
-    }
+        func sh(_ script: String, input: Data = Data()) throws -> (Int32, String) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", script]
+            let stdin = Pipe(), stdout = Pipe()
+            process.standardInput = stdin
+            process.standardOutput = stdout
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            try stdin.fileHandleForWriting.write(contentsOf: input)
+            try stdin.fileHandleForWriting.close()
+            let out = stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (process.terminationStatus, String(decoding: out, as: UTF8.self))
+        }
 
-    @Test func batchRejectsControlCharacters() {
-        // Un nombre remoto con salto de línea podría colar `!cmd` (corre en la Mac).
-        #expect(!RemoteFileSystem.isBatchSafe("get \"/tmp/a\"\n!open -a Calculator\n\""))
-        #expect(!RemoteFileSystem.isBatchSafe("/tmp/a\rb"))
-        #expect(!RemoteFileSystem.isBatchSafe("/tmp/a\u{0}b"))
-        #expect(!RemoteFileSystem.isBatchSafe("/tmp/\u{1B}[31m"))
-        #expect(RemoteFileSystem.isBatchSafe("get \"/tmp/ñandú q\\\"uo*te\""))
-    }
+        let (status, listing) = try sh(RemoteFileSystem.listScript(dir.path))
+        #expect(status == 0)
+        let entries = RemoteFileSystem.parseListing(listing, directory: dir.path)
+        #expect(Set(entries.map(\.name)) == [file.lastPathComponent, "sub", "link"])
+        #expect(entries.first { $0.name == "link" }?.kind == .directory)
+        #expect(entries.first { $0.name == file.lastPathComponent }?.permissions == 0o600)
 
-    @Test func quotesForSFTPBatch() {
-        #expect(RemoteFileSystem.quoted("/tmp/a b") == "\"/tmp/a b\"")
-        #expect(RemoteFileSystem.quoted("/tmp/q\"uo*te") == "\"/tmp/q\\\"uo*te\"")
-        #expect(RemoteFileSystem.quoted("/tmp/back\\slash") == "\"/tmp/back\\\\slash\"")
+        #expect(try sh(RemoteFileSystem.listScript(file.path)).0 == RemoteFileSystem.Exit.notADirectory)
+        #expect(try sh(RemoteFileSystem.listScript(dir.path + "/no")).0 == RemoteFileSystem.Exit.notFound)
+        #expect(try sh(RemoteFileSystem.readScript(file.path, limit: 100)) == (0, "hola"))
+        #expect(try sh(RemoteFileSystem.readScript(file.path, limit: 3)).0 == RemoteFileSystem.Exit.tooLarge)
+        #expect(try sh(RemoteFileSystem.readScript(dir.path, limit: 3)).0 == RemoteFileSystem.Exit.isDirectory)
+
+        #expect(try sh(RemoteFileSystem.writeScript(file.path), input: Data("chau".utf8)).0 == 0)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "chau")
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == [file.lastPathComponent, "sub", "link"])
     }
 }
 
