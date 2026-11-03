@@ -21,12 +21,21 @@ public struct RemoteFileSystem: FileSystem {
     public var isRemote: Bool { true }
 
     /// Códigos de salida de los scripts.
+    /// Códigos propios, lejos de los que usan `sh` y las utilidades (1, 2, 126, 127…).
     enum Exit {
-        static let notFound: Int32 = 2
-        static let notADirectory: Int32 = 3
-        static let tooLarge: Int32 = 4
-        static let isDirectory: Int32 = 5
+        static let notFound: Int32 = 102
+        static let notADirectory: Int32 = 103
+        static let tooLarge: Int32 = 104
+        static let isDirectory: Int32 = 105
+        static let incomplete: Int32 = 106
     }
+
+    /// Lo que el rc del shell remoto imprima (motd, `echo` en `.bashrc`) va antes de esta
+    /// marca y se descarta: no debe terminar dentro del archivo abierto.
+    static let outputMarker = Data("\u{1E}TERMHUB\u{1E}".utf8)
+
+    /// Tope de `localCopy`: una copia para abrir con otra app, no un volcado de GB a memoria.
+    static let copyLimit: Int64 = 1 << 30
 
     public func home() async throws -> String {
         let result = try await run("printf %s \"$HOME\"")
@@ -41,25 +50,31 @@ public struct RemoteFileSystem: FileSystem {
     }
 
     public func read(_ path: String, limit: Int64) async throws -> Data {
-        try await run(Self.readScript(path, limit: limit), path: path)
+        let data = try await run(Self.readScript(path, limit: limit), path: path)
+        // `head -c limit+1`: si llegó más que el límite, el archivo creció mientras se leía.
+        if data.count > limit { throw FileSystemError.tooLarge(Int64(data.count)) }
+        return data
     }
 
     public func write(_ data: Data, to path: String, replacing original: Data?) async throws {
         if let original {
             // Solo "ya no existe" cuenta como conflicto; una desconexión se reporta como tal.
             let current: Data
-            do { current = try await run(Self.readScript(path, limit: .max), path: path) } catch FileSystemError.notFound {
+            do {
+                current = try await read(path, limit: Int64(original.count))
+            } catch FileSystemError.notFound, FileSystemError.tooLarge {
+                // Ya no existe o creció: no es lo que se abrió.
                 throw FileSystemError.modifiedSinceOpened
             }
             guard current == original else { throw FileSystemError.modifiedSinceOpened }
         }
-        _ = try await run(Self.writeScript(path), path: path, input: data)
+        _ = try await run(Self.writeScript(path, size: data.count), path: path, input: data)
     }
 
     public func localCopy(of path: String) async throws -> URL {
         let target = cacheDirectory.appendingPathComponent(alias)
             .appendingPathComponent(FilePaths.components(path).joined(separator: "/"))
-        let data = try await run(Self.readScript(path, limit: .max), path: path)
+        let data = try await read(path, limit: Self.copyLimit)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: target, options: .atomic)
         return target
@@ -72,19 +87,22 @@ public struct RemoteFileSystem: FileSystem {
         "if stat -c %s . >/dev/null 2>&1; then f='-c %F|%s|%Y|%a|%n'; else f='-f %HT|%z|%m|%Lp|%N'; fi"
 
     /// Una línea `tipo|tamaño|mtime|permisos|nombre` por entrada; después de `--`, los
-    /// enlaces que apuntan a una carpeta.
+    /// enlaces que apuntan a una carpeta. `find … -exec … {} +` no choca con ARG_MAX en
+    /// carpetas enormes como lo haría un glob.
     static func listScript(_ path: String) -> String {
         let p = quoted(path)
         return """
-            cd -- \(p) 2>/dev/null || { [ -e \(p) ] && exit \(Exit.notADirectory); exit \(Exit.notFound); }
+            [ -e \(p) ] || exit \(Exit.notFound)
+            [ -d \(p) ] || exit \(Exit.notADirectory)
+            cd -- \(p) || exit 1
             \(statFormat)
-            stat $f -- * .[!.]* ..?* 2>/dev/null
+            find . -mindepth 1 -maxdepth 1 -exec stat $f {} +
             echo --
-            for e in * .[!.]* ..?*; do [ -L "$e" ] && [ -d "$e" ] && printf '%s\\n' "$e"; done
-            exit 0
+            find . -mindepth 1 -maxdepth 1 -type l -exec test -d {} \\; -print
             """
     }
 
+    /// `head -c` corta aunque el archivo crezca entre `stat` y la lectura, o sea un FIFO.
     static func readScript(_ path: String, limit: Int64) -> String {
         let p = quoted(path)
         return """
@@ -93,22 +111,34 @@ public struct RemoteFileSystem: FileSystem {
             \(statFormat)
             s=$(stat -L $f -- \(p) | cut -d'|' -f2)
             [ "$s" -gt \(limit) ] 2>/dev/null && { printf %s "$s" >&2; exit \(Exit.tooLarge); }
-            exec cat -- \(p)
+            head -c \(limit + 1) -- \(p)
             """
     }
 
-    /// El contenido llega por stdin. Temporal privado (umask 077) junto al original, con
-    /// su modo, y `mv`: nadie ve el archivo a medias ni un 600 queda legible. A través de
-    /// un enlace se escribe encima (no atómico): renombrar reemplazaría el enlace.
-    static func writeScript(_ path: String) -> String {
+    /// El contenido llega por stdin. Temporal privado (`mktemp`, 600) junto al original y,
+    /// solo si llegó completo (`size` bytes), su modo y `mv`: nadie ve el archivo a medias,
+    /// un 600 no queda legible y una conexión cortada no trunca el original.
+    ///
+    /// Se escribe encima (no atómico, pero conserva inodo, dueño y ACL) si es un enlace,
+    /// si el archivo es de otro usuario o si la carpeta no admite crear el temporal.
+    static func writeScript(_ path: String, size: Int) -> String {
         let p = quoted(path)
         return """
-            if [ -L \(p) ]; then exec cat > \(p); fi
+            check() { [ "$(wc -c < "$1" | tr -d ' ')" -eq \(size) ] || { rm -f -- "$1"; exit \(Exit.incomplete); }; }
+            inplace() {
+              t=$(mktemp "${TMPDIR:-/tmp}/termhub.XXXXXX") || exit 1
+              cat > "$t" || { rm -f -- "$t"; exit 1; }
+              check "$t"
+              cat -- "$t" > \(p) || { rm -f -- "$t"; exit 1; }
+              rm -f -- "$t"
+              exit 0
+            }
+            if [ -L \(p) ] || { [ -e \(p) ] && [ ! -O \(p) ]; }; then inplace; fi
+            t=$(mktemp \(p).termhub.XXXXXX 2>/dev/null) || inplace
             \(statFormat)
             m=$(stat $f -- \(p) 2>/dev/null | cut -d'|' -f4)
-            t=\(p).termhub-$$.tmp
-            umask 077
             cat > "$t" || { rm -f -- "$t"; exit 1; }
+            check "$t"
             [ -n "$m" ] && chmod "$m" "$t"
             mv -f -- "$t" \(p) || { rm -f -- "$t"; exit 1; }
             """
@@ -118,6 +148,14 @@ public struct RemoteFileSystem: FileSystem {
     /// nombres vienen del servidor y del OSC 7 remoto, así que no son de fiar.
     static func isCommandSafe(_ text: String) -> Bool {
         !text.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    /// Lo que recibe el shell de login remoto. El script viaja en base64: el comando
+    /// (sh, zsh, fish, csh…) solo lleva letras, dígitos y `+/=` entre comillas simples, sin
+    /// `\` ni comillas que un shell distinto de POSIX interprete a su manera.
+    static func remoteCommand(_ script: String) -> String {
+        let encoded = Data(("printf '\\036TERMHUB\\036'; " + script).utf8).base64EncodedString()
+        return "/bin/sh -c 'eval \"$(printf %s \(encoded) | base64 -d)\"'"
     }
 
     /// Un argumento para `sh` entre comillas simples.
@@ -134,15 +172,20 @@ public struct RemoteFileSystem: FileSystem {
             throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la abre por seguridad.")
         }
         let arguments = ["-o", "ControlMaster=no", "-o", "ControlPath=\(controlPath)", "-o", "BatchMode=yes",
-                         "-T", "--", alias, "/bin/sh -c " + Self.quoted(script)]
+                         "-T", "--", alias, Self.remoteCommand(script)]
         let result = try await Self.execute("/usr/bin/ssh", arguments: arguments, input: input)
         let stderr = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         switch result.status {
-        case 0: return result.stdout
+        case 0:
+            guard let marker = result.stdout.range(of: Self.outputMarker) else {
+                throw FileSystemError.failed("El servidor no devolvió una respuesta válida.")
+            }
+            return result.stdout[marker.upperBound...]
         case Exit.notFound: throw FileSystemError.notFound(path ?? "")
         case Exit.notADirectory: throw FileSystemError.notADirectory(path ?? "")
         case Exit.isDirectory: throw FileSystemError.failed("\(path ?? "") es una carpeta.")
         case Exit.tooLarge: throw FileSystemError.tooLarge(Int64(stderr) ?? 0)
+        case Exit.incomplete: throw FileSystemError.failed("El archivo no llegó completo al servidor; el original quedó intacto.")
         // 255: ssh no pudo usar el socket (la sesión se cerró).
         case 255: throw FileSystemError.unavailable
         default: throw FileSystemError.failed(stderr.isEmpty ? "El servidor respondió con código \(result.status)." : stderr)
@@ -200,11 +243,13 @@ public struct RemoteFileSystem: FileSystem {
     static func parseListing(_ output: String, directory: String) -> [FileEntry] {
         let lines = output.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let separator = lines.firstIndex(of: "--") ?? lines.endIndex
-        let directoryLinks = Set(lines[min(separator + 1, lines.endIndex)...])
+        // `find .` imprime `./nombre`.
+        func bare(_ name: String) -> String { name.hasPrefix("./") ? String(name.dropFirst(2)) : name }
+        let directoryLinks = Set(lines[min(separator + 1, lines.endIndex)...].map(bare))
         return lines[..<separator].compactMap { line -> FileEntry? in
             let fields = line.split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
             guard fields.count == 5, let size = Int64(fields[1]) else { return nil }
-            let name = fields[4]
+            let name = bare(fields[4])
             guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
             let type = fields[0].lowercased()
             let isSymlink = type.contains("symbolic link")

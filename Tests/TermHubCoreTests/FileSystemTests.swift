@@ -147,52 +147,90 @@ import Testing
         #expect(RemoteFileSystem.isCommandSafe("/tmp/ñandú q\"uo*te $(x) `y`"))
     }
 
-    /// Los scripts se ejecutan con `/bin/sh` local contra un directorio temporal: la misma
-    /// sintaxis que verá el servidor.
-    @Test func scriptsRunUnderPOSIXShell() throws {
+    /// Corre `command` como lo haría el shell de login remoto (`<shell> -c`) y quita lo
+    /// anterior a la marca, igual que `run`.
+    private func remote(_ script: String, shell: String = "/bin/sh", input: Data = Data()) throws -> (Int32, String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: shell)
+        // Un rc ruidoso: lo que imprima antes de la marca no debe llegar al contenido.
+        process.arguments = ["-c", "echo motd ruidoso; " + RemoteFileSystem.remoteCommand(script)]
+        let stdin = Pipe(), stdout = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        try stdin.fileHandleForWriting.write(contentsOf: input)
+        try stdin.fileHandleForWriting.close()
+        let out = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard let marker = out.range(of: RemoteFileSystem.outputMarker) else { return (process.terminationStatus, "") }
+        return (process.terminationStatus, String(decoding: out[marker.upperBound...], as: UTF8.self))
+    }
+
+    private func makeTree() throws -> (dir: URL, file: URL) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rfs \(UUID().uuidString)")
             .resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("sub"), withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("it's \"x\" $y.txt")
+        // Comillas, `$`, `\` al final y `|`: nada de eso puede romper el quoting.
+        let file = dir.appendingPathComponent("it's \"x\" $y|z\\")
         try Data("hola".utf8).write(to: file)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         try FileManager.default.createSymbolicLink(atPath: dir.appendingPathComponent("link").path, withDestinationPath: "sub")
+        return (dir, file)
+    }
 
-        func sh(_ script: String, input: Data = Data()) throws -> (Int32, String) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", script]
-            let stdin = Pipe(), stdout = Pipe()
-            process.standardInput = stdin
-            process.standardOutput = stdout
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            try stdin.fileHandleForWriting.write(contentsOf: input)
-            try stdin.fileHandleForWriting.close()
-            let out = stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return (process.terminationStatus, String(decoding: out, as: UTF8.self))
-        }
+    /// Los scripts corren con `/bin/sh` local (rama BSD de `stat`): la misma sintaxis que el servidor.
+    @Test func scriptsRunUnderPOSIXShell() throws {
+        let (dir, file) = try makeTree()
+        defer { try? FileManager.default.removeItem(at: dir) }
 
-        let (status, listing) = try sh(RemoteFileSystem.listScript(dir.path))
+        let (status, listing) = try remote(RemoteFileSystem.listScript(dir.path))
         #expect(status == 0)
         let entries = RemoteFileSystem.parseListing(listing, directory: dir.path)
         #expect(Set(entries.map(\.name)) == [file.lastPathComponent, "sub", "link"])
         #expect(entries.first { $0.name == "link" }?.kind == .directory)
         #expect(entries.first { $0.name == file.lastPathComponent }?.permissions == 0o600)
 
-        #expect(try sh(RemoteFileSystem.listScript(file.path)).0 == RemoteFileSystem.Exit.notADirectory)
-        #expect(try sh(RemoteFileSystem.listScript(dir.path + "/no")).0 == RemoteFileSystem.Exit.notFound)
-        #expect(try sh(RemoteFileSystem.readScript(file.path, limit: 100)) == (0, "hola"))
-        #expect(try sh(RemoteFileSystem.readScript(file.path, limit: 3)).0 == RemoteFileSystem.Exit.tooLarge)
-        #expect(try sh(RemoteFileSystem.readScript(dir.path, limit: 3)).0 == RemoteFileSystem.Exit.isDirectory)
+        #expect(try remote(RemoteFileSystem.listScript(file.path)).0 == RemoteFileSystem.Exit.notADirectory)
+        #expect(try remote(RemoteFileSystem.listScript(dir.path + "/no")).0 == RemoteFileSystem.Exit.notFound)
+        #expect(try remote(RemoteFileSystem.readScript(file.path, limit: 100)) == (0, "hola"))
+        #expect(try remote(RemoteFileSystem.readScript(file.path, limit: 3)).0 == RemoteFileSystem.Exit.tooLarge)
+        #expect(try remote(RemoteFileSystem.readScript(dir.path, limit: 3)).0 == RemoteFileSystem.Exit.isDirectory)
 
-        #expect(try sh(RemoteFileSystem.writeScript(file.path), input: Data("chau".utf8)).0 == 0)
+        #expect(try remote(RemoteFileSystem.writeScript(file.path, size: 4), input: Data("chau".utf8)).0 == 0)
         #expect(try String(contentsOf: file, encoding: .utf8) == "chau")
         let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
         #expect(mode == 0o600)
         #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == [file.lastPathComponent, "sub", "link"])
+    }
+
+    @Test func truncatedUploadKeepsOriginal() throws {
+        let (dir, file) = try makeTree()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Se esperaban 100 bytes y llegaron 3 (conexión cortada): el original queda intacto.
+        #expect(try remote(RemoteFileSystem.writeScript(file.path, size: 100), input: Data("cor".utf8)).0
+            == RemoteFileSystem.Exit.incomplete)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "hola")
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: dir.path)) == [file.lastPathComponent, "sub", "link"])
+    }
+
+    @Test func writeThroughSymlinkKeepsLink() throws {
+        let (dir, file) = try makeTree()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let link = dir.appendingPathComponent("al-archivo")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: file.lastPathComponent)
+        #expect(try remote(RemoteFileSystem.writeScript(link.path, size: 5), input: Data("nuevo".utf8)).0 == 0)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == file.lastPathComponent)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "nuevo")
+    }
+
+    /// El comando externo lo interpreta el shell de login del servidor, no siempre POSIX.
+    @Test(arguments: ["/bin/sh", "/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish", "/bin/csh"])
+    func remoteCommandSurvivesLoginShells(_ shell: String) throws {
+        guard FileManager.default.isExecutableFile(atPath: shell) else { return }
+        let (dir, file) = try makeTree()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(try remote(RemoteFileSystem.readScript(file.path, limit: 100), shell: shell) == (0, "hola"))
     }
 }
 

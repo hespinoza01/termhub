@@ -288,7 +288,8 @@ final class SessionStore: ObservableObject {
         // Ghostty pide cerrar la superficie (tecla tras "Process exited"): quitar la pestaña.
         let id = session.id
         session.terminal.onClose = { [weak self] _ in
-            MainActor.assumeIsolated { self?.close(id) }
+            // Diferido: `close` puede abrir un alert modal y no debe correr dentro del callback de Ghostty.
+            DispatchQueue.main.async { self?.close(id) }
         }
         sessions.append(session)
         selectedTab = .session(session.id)

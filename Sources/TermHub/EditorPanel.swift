@@ -22,30 +22,38 @@ final class EditorModel: ObservableObject {
 
     /// Abre `entry` con la app por defecto (lo conecta el explorador).
     var openExternally: ((FileEntry) -> Void)?
+    /// Cambia con cada apertura o cierre: una carga o un guardado que terminan tarde no
+    /// pisan el documento que se abrió después.
+    private var generation = 0
 
     init(fileSystem: (any FileSystem)?) {
         self.fileSystem = fileSystem
     }
 
-    var isOpen: Bool { document != nil || unopenable != nil }
+    var isOpen: Bool { document != nil || unopenable != nil || message != nil || isBusy }
     var isDirty: Bool { document.map { $0.text != text || $0.isDirty } ?? false }
 
     func open(_ entry: FileEntry) {
         guard let fileSystem, entry.path != document?.path else { return }
         guard confirmDiscard(action: "abrir \(entry.name)") else { return }
+        generation += 1
+        let request = generation
         isBusy = true
         message = nil
         Task {
-            defer { isBusy = false }
+            defer { if request == generation { isBusy = false } }
             do {
                 let data = try await fileSystem.read(entry.path, limit: TextDocument.sizeLimit)
+                guard request == generation else { return }
                 let document = try TextDocument(path: entry.path, data: data)
                 show(document)
             } catch TextDocument.OpenError.binary {
                 fail(entry, "\(entry.name) es un archivo binario.")
             } catch let error as FileSystemError {
+                guard request == generation else { return }
                 if case .tooLarge = error { fail(entry, error.message) } else { message = error.message }
             } catch {
+                guard request == generation else { return }
                 message = error.localizedDescription
             }
         }
@@ -72,6 +80,7 @@ final class EditorModel: ObservableObject {
     /// Cmd+S. Si el archivo cambió en disco desde que se abrió, pregunta antes de pisarlo.
     func save() {
         guard let fileSystem, var document, !isBusy else { return }
+        let request = generation
         document.text = text
         let data: Data
         do { data = try document.encoded() } catch {
@@ -80,7 +89,7 @@ final class EditorModel: ObservableObject {
         }
         isBusy = true
         Task {
-            defer { isBusy = false }
+            defer { if request == generation { isBusy = false } }
             do {
                 try await fileSystem.write(data, to: document.path, replacing: document.original)
             } catch FileSystemError.modifiedSinceOpened {
@@ -95,8 +104,10 @@ final class EditorModel: ObservableObject {
                 message = (error as? FileSystemError)?.message ?? error.localizedDescription
                 return
             }
+            // Si mientras se guardaba se abrió otro archivo o se cerró este, no se resucita.
+            guard request == generation, self.document?.path == document.path else { return }
             document.markSaved(data)
-            // Lo escrito mientras se guardaba sigue pendiente.
+            // Lo escrito mientras se guardaba sigue pendiente (`text` difiere).
             self.document = document
             message = nil
         }
@@ -104,6 +115,8 @@ final class EditorModel: ObservableObject {
 
     func close() {
         guard confirmDiscard(action: "cerrar \(document?.name ?? "el archivo")") else { return }
+        generation += 1
+        isBusy = false
         document = nil
         unopenable = nil
         text = ""
