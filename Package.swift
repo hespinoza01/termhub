@@ -13,6 +13,8 @@ let package = Package(
         .package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "2.2.2026100902"),
         // SQLite local: hosts, grupos y metadatos. El esquema es neutral (ver docs/design/esquema-bd.md).
         .package(url: "https://github.com/groue/GRDB.swift.git", .upToNextMajor(from: "7.0.0")),
+        // Editor interno: tree-sitter, números de línea y buscar. Exacta: el tema se ajusta a esta versión.
+        .package(url: "https://github.com/CodeEditApp/CodeEditSourceEditor.git", exact: "0.15.2"),
     ],
     targets: [
         .target(
@@ -24,6 +26,7 @@ let package = Package(
             dependencies: [
                 "TermHubCore",
                 .product(name: "GhosttyTerminal", package: "libghostty-spm"),
+                .product(name: "CodeEditSourceEditor", package: "CodeEditSourceEditor"),
             ],
             // Íconos de Simple Icons (CC0-1.0).
             resources: [.copy("Resources/OSIcons")]
