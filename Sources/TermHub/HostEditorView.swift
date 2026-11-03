@@ -71,12 +71,13 @@ struct HostEditorView: View {
     }
 
     private var note: String {
+        let base = "Se guarda en la base de datos local de TermHub (sin contraseñas ni llaves) y se copia "
+            + "a ~/.ssh/termhub.conf para que ssh también funcione fuera de la app."
         if mode.importedAlias != nil {
-            return "Se guarda en TermHub y se exporta a ~/.ssh/termhub.conf. El bloque original de "
-                + "~/.ssh/config no se toca: como el Include de termhub.conf va primero, sus valores "
-                + "ganan, y las opciones que TermHub no maneja (IdentityFile, ProxyJump…) siguen saliendo del original."
+            return base + " Tu bloque original en ~/.ssh/config no se modifica: los valores de aquí tienen "
+                + "prioridad, y las opciones que TermHub no maneja (IdentityFile, ProxyJump…) se siguen tomando de él."
         }
-        return "Se guarda en TermHub y se exporta a ~/.ssh/termhub.conf, incluido desde ~/.ssh/config."
+        return base
     }
 
     private func load() {
