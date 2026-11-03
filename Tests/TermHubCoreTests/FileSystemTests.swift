@@ -65,6 +65,19 @@ import Testing
         #expect(try Data(contentsOf: file) == Data("v3".utf8))
     }
 
+    @Test func writeKeepsPrivateModeAndLeavesNoTemporary() async throws {
+        let dir = try makeDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent(".env")
+        try Data("SECRET=1".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+
+        try await LocalFileSystem().write(Data("SECRET=2".utf8), to: file.path, replacing: nil)
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [".env"])
+    }
+
     @Test func writeThroughSymlinkKeepsTheLink() async throws {
         let dir = try makeDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -145,6 +158,15 @@ import Testing
         #expect(RemoteFileSystem.statEntry(dir, path: "/etc")?.kind == .directory)
     }
 
+    @Test func batchRejectsControlCharacters() {
+        // Un nombre remoto con salto de línea podría colar `!cmd` (corre en la Mac).
+        #expect(!RemoteFileSystem.isBatchSafe("get \"/tmp/a\"\n!open -a Calculator\n\""))
+        #expect(!RemoteFileSystem.isBatchSafe("/tmp/a\rb"))
+        #expect(!RemoteFileSystem.isBatchSafe("/tmp/a\u{0}b"))
+        #expect(!RemoteFileSystem.isBatchSafe("/tmp/\u{1B}[31m"))
+        #expect(RemoteFileSystem.isBatchSafe("get \"/tmp/ñandú q\\\"uo*te\""))
+    }
+
     @Test func quotesForSFTPBatch() {
         #expect(RemoteFileSystem.quoted("/tmp/a b") == "\"/tmp/a b\"")
         #expect(RemoteFileSystem.quoted("/tmp/q\"uo*te") == "\"/tmp/q\\\"uo*te\"")
@@ -158,6 +180,9 @@ import Testing
         #expect(ShellEscape.escape("it's \"x\" $HOME & *") == "it\\'s\\ \\\"x\\\"\\ \\$HOME\\ \\&\\ \\*")
         #expect(ShellEscape.escape("~/ñandú") == "~/ñandú")
         #expect(ShellEscape.escape(paths: ["/a b", "/c"]) == "/a\\ b /c")
+        // Con caracteres de control no basta `\`: el salto de línea ejecutaría lo que sigue.
+        #expect(ShellEscape.escape("/tmp/a\nrm -rf ~") == "$'/tmp/a\\012rm -rf ~'")
+        #expect(ShellEscape.escape("ñ\t'x'\u{1B}") == "$'ñ\\011\\047x\\047\\033'")
     }
 
     @Test func relativePaths() {
@@ -167,6 +192,9 @@ import Testing
         #expect(FilePaths.relative("/Users/h/x y/z", to: "/Users/h/x y/") == "z")
         // `~` no es una ruta absoluta: se devuelve tal cual.
         #expect(FilePaths.relative("~/a", to: "/Users/h") == "~/a")
+        // Un nombre que empieza con `-` o `~` no debe leerse como opción o expandirse.
+        #expect(FilePaths.relative("/home/u/-rf", to: "/home/u") == "./-rf")
+        #expect(FilePaths.relative("/home/u/~x", to: "/home/u") == "./~x")
     }
 
     @Test func joinParentAndNormalize() {

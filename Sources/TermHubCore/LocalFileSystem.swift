@@ -58,12 +58,23 @@ public struct LocalFileSystem: FileSystem {
                 throw FileSystemError.modifiedSinceOpened
             }
         }
-        let permissions = (try? fileManager.attributesOfItem(atPath: url.path))?[.posixPermissions]
+        let permissions = (try? fileManager.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber
+        // Temporal en la misma carpeta, con el modo final antes de tener datos, y rename(2):
+        // un archivo 600 nunca queda legible y nadie ve el contenido a medias.
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).termhub-\(UUID().uuidString.prefix(8))")
+        let mode = mode_t(permissions?.uint16Value ?? 0o644)
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, mode)
+        guard fd >= 0 else { throw Self.translate(POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO), path: path) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
-            try data.write(to: url, options: .atomic)
-            // La escritura atómica crea un archivo nuevo con permisos por defecto.
-            if let permissions { try fileManager.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path) }
+            // open(2) aplica la umask: se fija el modo exacto del original.
+            fchmod(fd, mode)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+            guard rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
+            try? fileManager.removeItem(at: temporary)
             throw Self.translate(error, path: path)
         }
     }
