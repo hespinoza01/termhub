@@ -30,11 +30,24 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
 
     /// Con `controlPath`, la sesión abre su propio ControlMaster ahí: un canal lateral
     /// para consultas ocultas (detección del SO) sin volver a autenticar.
-    public func sshCommand(controlPath: String?) -> String? {
+    /// Con `remoteCommand` (p. ej. `RemoteShellBootstrap`), ssh lo ejecuta en el servidor
+    /// con PTY (`-t`) en lugar de abrir el shell de login directamente.
+    public func sshCommand(controlPath: String?, remoteCommand: String? = nil) -> String? {
         guard isSafeAlias else { return nil }
-        guard let controlPath, Self.isShellSafePath(controlPath) else { return "/usr/bin/ssh -- \(alias)" }
-        // ControlPersist=no: el master muere con la pestaña aunque el config diga otra cosa.
-        return "/usr/bin/ssh -o ControlMaster=auto -o ControlPersist=no -o ControlPath=\(controlPath) -- \(alias)"
+        var parts = ["/usr/bin/ssh"]
+        if remoteCommand != nil { parts.append("-t") }
+        if let controlPath, Self.isShellSafePath(controlPath) {
+            // ControlPersist=no: el master muere con la pestaña aunque el config diga otra cosa.
+            parts += ["-o ControlMaster=auto", "-o ControlPersist=no", "-o ControlPath=\(controlPath)"]
+        }
+        parts += ["--", alias]
+        if let remoteCommand { parts.append(Self.singleQuoted(remoteCommand)) }
+        return parts.joined(separator: " ")
+    }
+
+    /// Un solo argumento para el shell local, sea cual sea su contenido.
+    static func singleQuoted(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// La ruta va sin comillas en un comando que interpreta el shell.

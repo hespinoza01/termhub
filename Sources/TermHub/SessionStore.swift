@@ -212,13 +212,27 @@ final class SessionStore: ObservableObject {
 
     // MARK: - Sesiones
 
+    /// Cada sesión SSH abre su ControlMaster: canal lateral para detectar el SO y para
+    /// el explorador (sftp) sin volver a autenticar. Si se puede, carga la integración de
+    /// shell remota para que la app reciba el cwd (OSC 7) y el fin de cada comando.
     func open(_ host: SSHHost) {
-        // Solo hace falta el canal lateral si todavía no sabemos el SO.
+        guard host.isSafeAlias else { return }
         let needsOS = library.metadata(for: host.alias).os == nil
-        let controlPath = needsOS ? newControlPath() : nil
-        guard let command = host.sshCommand(controlPath: controlPath) else { return }
-        start(title: host.alias, command: command)
-        if let controlPath { detectOS(of: host.alias, through: controlPath) }
+        let controlPath = newControlPath()
+        Task {
+            var remoteCommand: String?
+            if let resources = Self.ghosttyResources, await RemoteShellBootstrap.allowsInjection(alias: host.alias) {
+                remoteCommand = RemoteShellBootstrap.command(resources: resources)
+            }
+            guard let command = host.sshCommand(controlPath: controlPath, remoteCommand: remoteCommand) else { return }
+            start(title: host.alias, command: command)
+            if needsOS, let controlPath { detectOS(of: host.alias, through: controlPath) }
+        }
+    }
+
+    /// Lo fija libghostty al iniciar su runtime (antes de la primera terminal).
+    private static var ghosttyResources: URL? {
+        getenv("GHOSTTY_RESOURCES_DIR").map { URL(fileURLWithPath: String(cString: $0)) }
     }
 
     private func newControlPath() -> String? {

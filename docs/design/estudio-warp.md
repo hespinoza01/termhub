@@ -181,3 +181,17 @@ ssh -tt pcsnu-core '
   - Detectar el shell remoto. Esto funciona con zsh. Para bash: `ghostty.bash` + `bash-preexec`, y otro shell → `ssh` normal.
   - No usarlo con `RemoteCommand` ni con comandos que no sean interactivos.
   - Comprobar dentro de la app que libghostty-spm dispara `terminalDidFinishCommand` con estos OSC.
+
+### Integración en la app (2026-11-03, rama `feat/explorador-archivos-editor`)
+
+- **Dónde vive:** `RemoteShellBootstrap` (Core) arma el comando remoto y `SessionStore.open` lo usa en cada sesión SSH. Siempre se abre un ControlMaster propio.
+- **Shells:**
+  - zsh: `ZDOTDIR` temporal.
+  - bash: contrato `GHOSTTY_BASH_INJECT=1 ENV=… bash --posix -il`.
+  - otros shells: `$SHELL -l` sin integración.
+  - Todo va envuelto en `exec /bin/sh -c '…'` para que funcione aunque el shell de login sea fish o csh. El comando completo mide unos 36 KB.
+- **Ghostty descarta el OSC 7 cuyo host no es la Mac.** Comprobado en la app: con `file://pcsnu-core/…`, `workingDirectory` queda en `nil`.
+  - La copia remota de los scripts reporta `file://localhost/<ruta>`, y entonces sí llega (`/root` → `/etc` tras `cd`).
+  - La app sabe que la sesión es remota, así que esa ruta se interpreta como del servidor.
+- **bash remoto** (`SHELL=/bin/bash`): llegan OSC 7 y OSC 133 A/B/C/D.
+- **Se omite la integración** si `ssh -G <alias>` trae `remotecommand` o un `sessiontype` distinto de `default`.
