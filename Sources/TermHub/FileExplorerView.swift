@@ -4,6 +4,8 @@ import TermHubCore
 /// Panel lateral de archivos de la pestaña: sigue el cwd de su terminal.
 struct FileExplorerView: View {
     @ObservedObject var model: FileExplorerModel
+    /// Las pestañas ocultas siguen montadas: solo la visible lista archivos.
+    let isActive: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,8 +27,9 @@ struct FileExplorerView: View {
             }
         }
         .background(Theme.sidebar)
-        .onAppear { model.appear() }
+        .onAppear { if isActive { model.appear() } }
         .onDisappear { model.disappear() }
+        .onChange(of: isActive) { _, active in if active { model.appear() } else { model.disappear() } }
     }
 
     private var header: some View {
@@ -125,7 +128,10 @@ struct FileExplorerView: View {
     private func menu(for entry: FileEntry) -> some View {
         if entry.kind == .directory {
             Button("Abrir") { model.navigate(to: entry.path) }
-            Button("cd aquí en la terminal") { model.changeTerminalDirectory(to: entry) }
+            // Escribe `cd` + Enter: solo con integración de shell, que indica que hay un prompt.
+            if model.terminalDirectory != nil {
+                Button("cd aquí en la terminal") { model.changeTerminalDirectory(to: entry) }
+            }
         } else {
             Button("Abrir en el editor") { model.activate(entry) }
         }
@@ -136,7 +142,9 @@ struct FileExplorerView: View {
             Button("Mostrar en Finder") { model.revealInFinder(entry) }
         }
         Divider()
-        Button("Copiar ruta relativa") { model.copy(model.relativePath(of: entry), notice: "Ruta relativa copiada.") }
+        if let relative = model.relativePath(of: entry) {
+            Button("Copiar ruta relativa") { model.copy(relative, notice: "Ruta relativa copiada.") }
+        }
         Button("Copiar ruta absoluta") { model.copy(entry.path, notice: "Ruta absoluta copiada.") }
         Button("Insertar ruta en la terminal") { model.insertIntoTerminal(entry) }
     }

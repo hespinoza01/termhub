@@ -47,11 +47,21 @@ private struct TerminalPane: View {
     var body: some View {
         HStack(spacing: 0) {
             if showsExplorer {
-                FileExplorerView(model: session.explorer)
+                FileExplorerView(model: session.explorer, isActive: isSelected)
                     .frame(width: explorerWidth)
                 ResizeHandle(width: $explorerWidth)
             }
-            TerminalSurfaceView(context: session.terminal)
+            terminal
+            EditorSlot(model: session.explorer.editor)
+        }
+        .opacity(isSelected ? 1 : 0)
+        .allowsHitTesting(isSelected)
+        .onAppear { activate(isSelected) }
+        .onChange(of: isSelected) { _, visible in activate(visible) }
+    }
+
+    private var terminal: some View {
+        TerminalSurfaceView(context: session.terminal)
                 .overlay {
                     if isDropTarget {
                         RoundedRectangle(cornerRadius: 4).stroke(Theme.accent, lineWidth: 2).allowsHitTesting(false)
@@ -60,11 +70,6 @@ private struct TerminalPane: View {
                 // La vista de AppKit de libghostty no acepta drops: archivos de Finder o del
                 // explorador se pegan como rutas escapadas, como en Ghostty.
                 .onDrop(of: [.fileURL, .plainText], isTargeted: $isDropTarget, perform: drop)
-        }
-        .opacity(isSelected ? 1 : 0)
-        .allowsHitTesting(isSelected)
-        .onAppear { activate(isSelected) }
-        .onChange(of: isSelected) { _, visible in activate(visible) }
     }
 
     private func drop(_ providers: [NSItemProvider]) -> Bool {
@@ -83,10 +88,13 @@ private struct TerminalPane: View {
             }
             return true
         }
-        // Texto (rutas remotas del explorador, ya escapadas): se pega tal cual.
+        // Texto (rutas remotas del explorador, ya escapadas): se pega tal cual, salvo que
+        // traiga saltos de línea u otros controles. Sin bracketed paste, un texto arrastrado
+        // desde otra app con "\n" ejecutaría comandos al soltarlo.
         guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return false }
         _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let text = object as? String else { return }
+            guard let text = object as? String, !text.isEmpty,
+                  !text.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return }
             Task { @MainActor in terminal.paste(text: text + " ") }
         }
         return true
@@ -110,9 +118,25 @@ private struct TerminalPane: View {
     }
 }
 
-/// Borde arrastrable entre el explorador y la terminal.
+/// Panel del editor a la derecha de la terminal, solo con un archivo abierto.
+private struct EditorSlot: View {
+    @ObservedObject var model: EditorModel
+    @AppStorage("editorWidth") private var width = 520.0
+
+    var body: some View {
+        if model.isOpen {
+            ResizeHandle(width: $width, growsToTheLeft: true, range: 280...1200)
+            EditorPanel(model: model).frame(width: width)
+        }
+    }
+}
+
+/// Borde arrastrable entre un panel lateral y la terminal.
 private struct ResizeHandle: View {
     @Binding var width: Double
+    /// Panel a la derecha: arrastrar hacia la izquierda lo agranda.
+    var growsToTheLeft = false
+    var range: ClosedRange<Double> = 180...520
     @State private var start: Double?
 
     var body: some View {
@@ -120,15 +144,15 @@ private struct ResizeHandle: View {
             .fill(Color.black.opacity(0.4))
             .frame(width: 1)
             .overlay(Color.clear.frame(width: 7).contentShape(Rectangle()))
-            .onHover { inside in
-                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-            }
+            // pointerStyle no deja el cursor atascado si la vista desaparece con el mouse encima.
+            .pointerStyle(.columnResize)
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
                         let base = start ?? width
                         start = base
-                        width = min(max(base + value.translation.width, 180), 520)
+                        let delta = growsToTheLeft ? -value.translation.width : value.translation.width
+                        width = min(max(base + delta, range.lowerBound), range.upperBound)
                     }
                     .onEnded { _ in start = nil }
             )

@@ -25,6 +25,8 @@ struct TermHubApp: App {
                     .keyboardShortcut("t", modifiers: .command)
             }
             CommandGroup(replacing: .saveItem) {
+                Button("Guardar archivo") { store.currentSession?.explorer.editor.save() }
+                    .keyboardShortcut("s", modifiers: .command)
                 Button("Cerrar pestaña") { store.closeCurrent() }
                     .keyboardShortcut("w", modifiers: .command)
             }

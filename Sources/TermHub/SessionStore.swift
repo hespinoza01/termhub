@@ -295,6 +295,9 @@ final class SessionStore: ObservableObject {
     }
 
     func close(_ id: UUID) {
+        // El botón ✕, Cmd+W y el fin del proceso pasan por aquí: no perder ediciones sin avisar.
+        if let session = sessions.first(where: { $0.id == id }),
+           !session.explorer.editor.confirmDiscard(action: "cerrar la pestaña \(session.title)") { return }
         let ids = sessions.map(\.id)
         let current: UUID? = if case let .session(selected) = selectedTab { selected } else { nil }
         let next = selectionAfterClosing(id, in: ids, selected: current)
@@ -315,6 +318,17 @@ final class SessionStore: ObservableObject {
     /// Pregunta antes de salir si hay sesiones abiertas. Una sola terminal local (la del
     /// arranque) no cuenta: si no, Cmd+Q preguntaría siempre.
     func confirmQuit() -> Bool {
+        let unsaved = sessions.filter { $0.explorer.editor.isDirty }
+        if !unsaved.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Hay archivos con cambios sin guardar."
+            alert.informativeText = unsaved.compactMap { $0.explorer.editor.document?.name }.joined(separator: ", ")
+                + "\nSi sales, se pierden."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Salir sin guardar")
+            alert.addButton(withTitle: "Cancelar")
+            return alert.runModal() == .alertFirstButtonReturn
+        }
         guard sessions.count > 1 || sessions.contains(where: { !$0.isLocal }) else { return true }
         let alert = NSAlert()
         alert.messageText = "¿Salir de TermHub?"
@@ -343,6 +357,12 @@ final class SessionStore: ObservableObject {
     /// Cmd+T / botón +: abre una terminal local. Hosts queda en su pestaña fija.
     func newTab() {
         start(title: "Local", command: nil)
+    }
+
+    /// Pestaña de terminal seleccionada, si la hay.
+    var currentSession: TerminalSession? {
+        guard case let .session(id) = selectedTab else { return nil }
+        return sessions.first { $0.id == id }
     }
 
     func toggleExplorer() {

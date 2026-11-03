@@ -33,12 +33,14 @@ final class FileExplorerModel: ObservableObject {
     /// Con el panel oculto no se lista: en remoto cada `cd` costaría un sftp.
     private var isVisible = false
 
-    /// Abre un archivo en el editor interno (lo conecta la vista).
-    var onOpenInEditor: ((FileEntry) -> Void)?
+    /// Editor del panel derecho de la misma pestaña, sobre el mismo `FileSystem`.
+    let editor: EditorModel
 
     init(fileSystem: (any FileSystem)?, terminal: TerminalViewState) {
         self.fileSystem = fileSystem
         self.terminal = terminal
+        editor = EditorModel(fileSystem: fileSystem)
+        editor.openExternally = { [weak self] entry in self?.openWithDefaultApp(entry) }
         subscription = terminal.$workingDirectory
             .removeDuplicates()
             .sink { [weak self] path in
@@ -56,13 +58,13 @@ final class FileExplorerModel: ObservableObject {
     func appear() {
         isVisible = true
         guard fileSystem != nil else { return }
-        if followsTerminal, let terminalDirectory {
+        if error != nil {
+            // Quedó esperando la conexión (o falló) mientras estaba oculto: reintenta.
+            if directory == nil { loadHome() } else { refresh() }
+        } else if followsTerminal, let terminalDirectory {
             if terminalDirectory != directory { load(terminalDirectory) }
         } else if directory == nil {
             loadHome()
-        } else if error != nil {
-            // Quedó esperando la conexión (o falló) mientras estaba oculto: reintenta.
-            refresh()
         }
     }
 
@@ -95,7 +97,7 @@ final class FileExplorerModel: ObservableObject {
     }
 
     func refresh() {
-        if let directory { load(directory) }
+        if let directory { load(directory) } else { loadHome() }
     }
 
     /// Doble clic: carpeta → entra; archivo → editor. Un enlace remoto sin tipo
@@ -103,7 +105,7 @@ final class FileExplorerModel: ObservableObject {
     func activate(_ entry: FileEntry) {
         switch entry.kind {
         case .directory: navigate(to: entry.path)
-        case .file: onOpenInEditor?(entry)
+        case .file: editor.open(entry)
         case .other:
             guard entry.isSymlink, let fileSystem else { return }
             Task {
@@ -111,7 +113,7 @@ final class FileExplorerModel: ObservableObject {
                     _ = try await fileSystem.list(entry.path)
                     navigate(to: entry.path)
                 } catch FileSystemError.notADirectory, FileSystemError.notFound {
-                    onOpenInEditor?(entry)
+                    editor.open(entry)
                 } catch {
                     self.error = (error as? FileSystemError)?.message ?? error.localizedDescription
                 }
@@ -192,8 +194,9 @@ final class FileExplorerModel: ObservableObject {
 
     // MARK: - Acciones
 
-    func relativePath(of entry: FileEntry) -> String {
-        FilePaths.relative(entry.path, to: terminalDirectory ?? directory ?? "/")
+    /// Relativa al cwd del shell; sin integración de shell no se sabe cuál es (`nil`).
+    func relativePath(of entry: FileEntry) -> String? {
+        terminalDirectory.map { FilePaths.relative(entry.path, to: $0) }
     }
 
     func copy(_ text: String, notice: String) {
@@ -206,8 +209,7 @@ final class FileExplorerModel: ObservableObject {
     /// cwd de la terminal, absoluta si no.
     func insertIntoTerminal(_ entry: FileEntry) {
         guard let terminal else { return }
-        let relative = relativePath(of: entry)
-        let path = relative.hasPrefix("..") ? entry.path : relative
+        let path = relativePath(of: entry).flatMap { $0.hasPrefix("..") ? nil : $0 } ?? entry.path
         terminal.paste(text: ShellEscape.escape(path) + " ")
         focusTerminal()
     }
