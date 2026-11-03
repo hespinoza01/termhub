@@ -10,11 +10,14 @@ final class TerminalSession: Identifiable {
     let title: String
     let terminal: TerminalViewState
     let isLocal: Bool
+    let explorer: FileExplorerModel
 
-    init(title: String, command: String?, controller: TerminalController) {
+    /// `fileSystem`: el del explorador; local si `command` es nil.
+    init(title: String, command: String?, fileSystem: (any FileSystem)?, controller: TerminalController) {
         self.title = title
         isLocal = command == nil
         terminal = TerminalViewState(controller: controller)
+        explorer = FileExplorerModel(fileSystem: command == nil ? LocalFileSystem() : fileSystem, terminal: terminal)
         terminal.configuration = TerminalSurfaceOptions(
             backend: .exec,
             // Sin comando, Ghostty lanza el shell por defecto del usuario.
@@ -31,7 +34,7 @@ private extension TerminalConfiguration {
     /// menú de TermHub cuando la terminal tiene foco. Se desactivan para que
     /// lleguen al menú (Cmd+T, Cmd+W, Cmd+1…9, Cmd+Shift+[ ], Ctrl+Tab).
     func unbindingAppShortcuts() -> TerminalConfiguration {
-        var keys = ["super+t", "super+w", "super+alt+w", "super+shift+[", "super+shift+]",
+        var keys = ["super+t", "super+w", "super+b", "super+alt+w", "super+shift+[", "super+shift+]",
                     "ctrl+tab", "ctrl+shift+tab"]
         keys += (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
         return keys.reduce(self) { $0.custom("keybind", "\($1)=unbind") }
@@ -82,6 +85,10 @@ final class SessionStore: ObservableObject {
     /// Se incrementa para pedir foco en la barra de búsqueda (Cmd+T / botón +).
     @Published private(set) var searchFocusRequest = 0
     @Published var lastError: String?
+    /// Panel de archivos a la izquierda de cada terminal (Cmd+B).
+    @Published var isExplorerVisible = UserDefaults.standard.object(forKey: "explorerVisible") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(isExplorerVisible, forKey: "explorerVisible") }
+    }
 
     /// Una sola instancia de libghostty para todas las pestañas.
     private let controller = TerminalController(
@@ -225,10 +232,17 @@ final class SessionStore: ObservableObject {
                 remoteCommand = RemoteShellBootstrap.command(resources: resources)
             }
             guard let command = host.sshCommand(controlPath: controlPath, remoteCommand: remoteCommand) else { return }
-            start(title: host.alias, command: command)
+            let fileSystem = controlPath.map {
+                RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache)
+            }
+            start(title: host.alias, command: command, fileSystem: fileSystem)
             if needsOS, let controlPath { detectOS(of: host.alias, through: controlPath) }
         }
     }
+
+    /// Copias de archivos remotos para abrir con otras apps, y temporales de sftp.
+    private static let remoteCache = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/TermHub/remote")
 
     /// Lo fija libghostty al iniciar su runtime (antes de la primera terminal).
     private static var ghosttyResources: URL? {
@@ -269,8 +283,8 @@ final class SessionStore: ObservableObject {
         search = ""
     }
 
-    private func start(title: String, command: String?) {
-        let session = TerminalSession(title: title, command: command, controller: controller)
+    private func start(title: String, command: String?, fileSystem: (any FileSystem)? = nil) {
+        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem, controller: controller)
         // Ghostty pide cerrar la superficie (tecla tras "Process exited"): quitar la pestaña.
         let id = session.id
         session.terminal.onClose = { [weak self] _ in
@@ -329,6 +343,10 @@ final class SessionStore: ObservableObject {
     /// Cmd+T / botón +: abre una terminal local. Hosts queda en su pestaña fija.
     func newTab() {
         start(title: "Local", command: nil)
+    }
+
+    func toggleExplorer() {
+        isExplorerVisible.toggle()
     }
 
     func focusSearch() {

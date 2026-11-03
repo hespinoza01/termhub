@@ -28,6 +28,10 @@ struct TermHubApp: App {
                 Button("Cerrar pestaña") { store.closeCurrent() }
                     .keyboardShortcut("w", modifiers: .command)
             }
+            CommandGroup(after: .sidebar) {
+                Button(store.isExplorerVisible ? "Ocultar archivos" : "Mostrar archivos") { store.toggleExplorer() }
+                    .keyboardShortcut("b", modifiers: .command)
+            }
             CommandMenu("Pestañas") {
                 Button("Pestaña anterior") { store.selectAdjacentTab(-1) }
                     .keyboardShortcut("[", modifiers: [.command, .shift])

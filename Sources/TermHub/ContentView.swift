@@ -1,5 +1,7 @@
 import GhosttyTerminal
 import SwiftUI
+import TermHubCore
+import UniformTypeIdentifiers
 
 /// Raíz: barra de pestañas + contenido. Las terminales viven siempre montadas aquí
 /// con identidad estable, para que cambiar de pestaña nunca mate ni relance `ssh`.
@@ -14,7 +16,8 @@ struct ContentView: View {
                     .opacity(store.selectedTab == .hosts ? 1 : 0)
                     .allowsHitTesting(store.selectedTab == .hosts)
                 ForEach(store.sessions) { session in
-                    TerminalPane(session: session, isSelected: store.selectedTab == .session(session.id))
+                    TerminalPane(session: session, isSelected: store.selectedTab == .session(session.id),
+                                 showsExplorer: store.isExplorerVisible)
                 }
             }
         }
@@ -37,13 +40,56 @@ struct ContentView: View {
 private struct TerminalPane: View {
     let session: TerminalSession
     let isSelected: Bool
+    let showsExplorer: Bool
+    @AppStorage("explorerWidth") private var explorerWidth = 260.0
+    @State private var isDropTarget = false
 
     var body: some View {
-        TerminalSurfaceView(context: session.terminal)
-            .opacity(isSelected ? 1 : 0)
-            .allowsHitTesting(isSelected)
-            .onAppear { activate(isSelected) }
-            .onChange(of: isSelected) { _, visible in activate(visible) }
+        HStack(spacing: 0) {
+            if showsExplorer {
+                FileExplorerView(model: session.explorer)
+                    .frame(width: explorerWidth)
+                ResizeHandle(width: $explorerWidth)
+            }
+            TerminalSurfaceView(context: session.terminal)
+                .overlay {
+                    if isDropTarget {
+                        RoundedRectangle(cornerRadius: 4).stroke(Theme.accent, lineWidth: 2).allowsHitTesting(false)
+                    }
+                }
+                // La vista de AppKit de libghostty no acepta drops: archivos de Finder o del
+                // explorador se pegan como rutas escapadas, como en Ghostty.
+                .onDrop(of: [.fileURL, .plainText], isTargeted: $isDropTarget, perform: drop)
+        }
+        .opacity(isSelected ? 1 : 0)
+        .allowsHitTesting(isSelected)
+        .onAppear { activate(isSelected) }
+        .onChange(of: isSelected) { _, visible in activate(visible) }
+    }
+
+    private func drop(_ providers: [NSItemProvider]) -> Bool {
+        let terminal = session.terminal
+        let files = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        if !files.isEmpty {
+            Task {
+                var paths: [String] = []
+                for provider in files {
+                    if let url = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? Data,
+                       let fileURL = URL(dataRepresentation: url, relativeTo: nil) {
+                        paths.append(fileURL.path)
+                    }
+                }
+                if !paths.isEmpty { terminal.paste(text: ShellEscape.escape(paths: paths) + " ") }
+            }
+            return true
+        }
+        // Texto (rutas remotas del explorador, ya escapadas): se pega tal cual.
+        guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return false }
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let text = object as? String else { return }
+            Task { @MainActor in terminal.paste(text: text + " ") }
+        }
+        return true
     }
 
     private func activate(_ visible: Bool) {
@@ -61,5 +107,30 @@ private struct TerminalPane: View {
         DispatchQueue.main.async {
             _ = session.terminal.attachedPlatformView?.acquireProgrammaticFocus()
         }
+    }
+}
+
+/// Borde arrastrable entre el explorador y la terminal.
+private struct ResizeHandle: View {
+    @Binding var width: Double
+    @State private var start: Double?
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.black.opacity(0.4))
+            .frame(width: 1)
+            .overlay(Color.clear.frame(width: 7).contentShape(Rectangle()))
+            .onHover { inside in
+                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        let base = start ?? width
+                        start = base
+                        width = min(max(base + value.translation.width, 180), 520)
+                    }
+                    .onEnded { _ in start = nil }
+            )
     }
 }

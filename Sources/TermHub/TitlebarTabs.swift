@@ -41,6 +41,15 @@ struct TitlebarTabs: View {
             .help("Nueva terminal (⌘T)")
 
             Spacer(minLength: 0)
+
+            if case .session = store.selectedTab {
+                Button { store.toggleExplorer() } label: {
+                    Image(systemName: "sidebar.left").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(store.isExplorerVisible ? Theme.accent : Theme.secondaryText)
+                .help(store.isExplorerVisible ? "Ocultar archivos (⌘B)" : "Mostrar archivos (⌘B)")
+            }
         }
         .padding(.horizontal, 8)
         .frame(height: 40)
