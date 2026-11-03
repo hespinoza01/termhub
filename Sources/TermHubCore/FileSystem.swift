@@ -1,0 +1,80 @@
+import Foundation
+
+/// Una entrada de un directorio, local o del servidor.
+public struct FileEntry: Identifiable, Hashable, Sendable {
+    public enum Kind: Sendable { case directory, file, other }
+
+    public var id: String { path }
+    public let name: String
+    /// Ruta absoluta (POSIX).
+    public let path: String
+    /// Para un enlace simbólico, el tipo del destino cuando se conoce (`other` si no).
+    public let kind: Kind
+    public let isSymlink: Bool
+    public let size: Int64?
+    public let modified: Date?
+    /// Permisos POSIX (`0o644`), si se conocen.
+    public let permissions: Int?
+
+    public init(name: String, path: String, kind: Kind, isSymlink: Bool = false,
+                size: Int64? = nil, modified: Date? = nil, permissions: Int? = nil) {
+        self.name = name
+        self.path = path
+        self.kind = kind
+        self.isSymlink = isSymlink
+        self.size = size
+        self.modified = modified
+        self.permissions = permissions
+    }
+
+    public var isHidden: Bool { name.hasPrefix(".") }
+
+    /// Carpetas primero; dentro de cada grupo, orden natural ("a2" antes que "a10").
+    public static func sorted(_ entries: [FileEntry]) -> [FileEntry] {
+        entries.sorted { lhs, rhs in
+            let (l, r) = (lhs.kind == .directory, rhs.kind == .directory)
+            if l != r { return l }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+}
+
+public enum FileSystemError: Error, Equatable, Sendable {
+    /// El archivo cambió (o desapareció) desde que se abrió.
+    case modifiedSinceOpened
+    case tooLarge(Int64)
+    case notFound(String)
+    case notADirectory(String)
+    /// Sin conexión: la sesión SSH aún no autenticó o ya se cerró.
+    case unavailable
+    /// Mensaje del sistema o de `sftp`.
+    case failed(String)
+
+    public var message: String {
+        switch self {
+        case .modifiedSinceOpened: "El archivo cambió desde que se abrió."
+        case .tooLarge(let size):
+            "El archivo pesa \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)); es demasiado grande para el editor."
+        case .notFound(let path): "No existe \(path)."
+        case .notADirectory(let path): "\(path) no es una carpeta."
+        case .unavailable: "La conexión con el servidor no está disponible."
+        case .failed(let message): message
+        }
+    }
+}
+
+/// Acceso a archivos para el explorador y el editor. Rutas absolutas POSIX.
+public protocol FileSystem: Sendable {
+    var isRemote: Bool { get }
+    /// Directorio inicial cuando la terminal aún no reportó su cwd.
+    func home() async throws -> String
+    /// Contenido del directorio, sin `.` ni `..`, ordenado con `FileEntry.sorted`.
+    func list(_ path: String) async throws -> [FileEntry]
+    /// Contenido completo. Lanza `tooLarge` si supera `limit` bytes.
+    func read(_ path: String, limit: Int64) async throws -> Data
+    /// Reemplaza el contenido conservando los permisos. Con `original`, lanza
+    /// `modifiedSinceOpened` si el archivo ya no tiene ese contenido.
+    func write(_ data: Data, to path: String, replacing original: Data?) async throws
+    /// Archivo local para abrir con otra app (en remoto, una copia descargada).
+    func localCopy(of path: String) async throws -> URL
+}
