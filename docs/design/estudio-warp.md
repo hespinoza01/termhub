@@ -156,3 +156,28 @@ Consecuencias:
   que la integración asigne un atajo propio (como hace Warp), no confiar en `Ctrl+U`.
 - **Por verificar en libghostty-spm:** si expone el estado de pantalla alternativa y si permite
   leer el texto de la salida de un comando (para "copiar salida del bloque").
+
+## Resultado del spike de integración remota (2026-11-03)
+
+Probado contra `pcsnu-core` (Ubuntu, zsh 5.9) sin tocar el servidor:
+
+```sh
+ssh -tt pcsnu-core '
+  d=$(mktemp -d) && trap '\''rm -rf "$d"'\'' EXIT HUP INT TERM &&
+  printf %s <base64 de zsh/.zshenv> | base64 -d > $d/.zshenv &&
+  printf %s <base64 de zsh/ghostty-integration> | base64 -d > $d/ghostty-integration &&
+  [ -n "${ZDOTDIR+x}" ] && export GHOSTTY_ZSH_ZDOTDIR="$ZDOTDIR"
+  ZDOTDIR=$d zsh -il'
+```
+
+- Los dos archivos son la integración MIT de libghostty-spm. El comando completo mide unos 7.8 KB.
+- **Llega:**
+  - OSC 133 `A` (inicio de prompt), `C` (inicio de salida) y `D;<exit>` con el código correcto (`0` y `1`).
+  - OSC 7 `file://pcsnu-core/<cwd>`, que se actualiza con `cd`.
+  - OSC 1/2 (título).
+- **No llega:** OSC 133 `B` (fin de prompt), porque la integración no lo emite.
+- **Limpieza:** el directorio temporal se borra al salir y en el servidor no queda nada. En la prueba se borraba solo al terminar zsh con normalidad. El `trap` de arriba también lo borra si la conexión se cae.
+- **Falta para producción:**
+  - Detectar el shell remoto. Esto funciona con zsh. Para bash: `ghostty.bash` + `bash-preexec`, y otro shell → `ssh` normal.
+  - No usarlo con `RemoteCommand` ni con comandos que no sean interactivos.
+  - Comprobar dentro de la app que libghostty-spm dispara `terminalDidFinishCommand` con estos OSC.

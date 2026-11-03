@@ -13,7 +13,10 @@ struct TermHubApp: App {
                 .environmentObject(store)
                 .frame(minWidth: 960, minHeight: 600)
                 .preferredColorScheme(.dark)
-                .onAppear { appDelegate.store = store }
+                .onAppear {
+                    appDelegate.store = store
+                    store.openStartupTerminal()
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
