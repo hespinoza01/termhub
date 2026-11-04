@@ -118,7 +118,9 @@ public struct AgentKeyStore: Sendable {
 
     #if canImport(Security)
     private func query(_ id: UUID) -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: id.uuidString]
+        // Nunca al Llavero de iCloud: el respaldo es la bóveda, no la sincronización.
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: id.uuidString,
+         kSecAttrSynchronizable: false]
     }
     #endif
 }

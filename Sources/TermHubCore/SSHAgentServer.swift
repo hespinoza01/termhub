@@ -62,6 +62,7 @@ public final class SSHAgentServer: @unchecked Sendable {
 
     /// El hilo de `accept` retiene al servidor mientras corre: hay que llamar `stop`.
     public func start() throws {
+        guard !isRunning else { return }
         try prepareDirectory()
         try removeStaleSocket()
 
@@ -75,6 +76,8 @@ public final class SSHAgentServer: @unchecked Sendable {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure.system("socket", errno) }
+        // Las shells y ssh que lanza la app no heredan el socket del agente.
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
@@ -82,6 +85,7 @@ public final class SSHAgentServer: @unchecked Sendable {
         guard bound == 0, chmod(socketPath, 0o600) == 0, listen(fd, 16) == 0 else {
             let code = errno
             close(fd)
+            if bound == 0 { unlink(socketPath) }
             throw Failure.system("bind", code)
         }
         var info = stat()
@@ -97,12 +101,14 @@ public final class SSHAgentServer: @unchecked Sendable {
 
     /// Cierra el socket y las conexiones abiertas, y borra el archivo si sigue siendo el nuestro.
     public func stop() {
-        let (fd, open, inode) = lock.withLock { () -> (Int32, Set<Int32>, ino_t) in
+        // `shutdown` bajo el lock: el hilo de cada conexión cierra su fd con el mismo lock,
+        // así nunca se apaga un descriptor ya cerrado y reasignado.
+        let (fd, inode) = lock.withLock { () -> (Int32, ino_t) in
             defer { listener = -1; clients = []; socketInode = 0 }
-            return (listener, clients, socketInode)
+            for client in clients { shutdown(client, SHUT_RDWR) }
+            return (listener, socketInode)
         }
         guard fd >= 0 else { return }
-        for client in open { shutdown(client, SHUT_RDWR) }
         // El hilo de `accept` lo cierra al salir, en su siguiente `poll` (≤ 250 ms):
         // cerrarlo aquí dejaría ese hilo usando un descriptor que el sistema podría reasignar.
         var info = stat()
@@ -156,7 +162,11 @@ public final class SSHAgentServer: @unchecked Sendable {
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             guard poll(&descriptor, 1, 250) > 0 else { continue }
             let client = accept(fd, nil, nil)
-            if client < 0 { continue }
+            if client < 0 {
+                usleep(50_000) // p. ej. EMFILE: sin pausa el loop giraría al 100 %
+                continue
+            }
+            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
             var noSigPipe: Int32 = 1
             setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             var uid: uid_t = 0, gid: gid_t = 0
@@ -173,7 +183,14 @@ public final class SSHAgentServer: @unchecked Sendable {
             }
             let thread = Thread { [weak self] in
                 self?.serve(client)
-                close(client)
+                if let self {
+                    self.lock.withLock {
+                        self.clients.remove(client)
+                        close(client)
+                    }
+                } else {
+                    close(client)
+                }
             }
             thread.name = "TermHub ssh-agent conexión"
             thread.start()
@@ -182,7 +199,6 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     private func serve(_ client: Int32) {
-        defer { lock.withLock { _ = clients.remove(client) } }
         let pid = Self.peerPID(client)
         while let message = Self.readMessage(client) {
             let reply = handle(message, peerPID: pid)
@@ -207,10 +223,13 @@ public final class SSHAgentServer: @unchecked Sendable {
         case Message.signRequest:
             guard let blob = try? reader.string(), let data = try? reader.string(), let flags = try? reader.uint32(),
                   reader.isAtEnd,
-                  let stored = (try? identities())?.first(where: { $0.publicBlob == blob })
+                  let matches = (try? identities())?.filter({ $0.publicBlob == blob }), let stored = matches.first
             else { return Data([Message.failure]) }
-            if stored.confirm, !waitForConfirmation(SignRequest(key: stored, peerPID: peerPID)) {
-                return Data([Message.failure])
+            // Con la misma llave guardada dos veces, basta que una pida confirmación.
+            if matches.contains(where: \.confirm) {
+                guard waitForConfirmation(SignRequest(key: stored, peerPID: peerPID)), isRunning else {
+                    return Data([Message.failure])
+                }
             }
             guard let key = try? privateKey(stored), key.publicBlob == blob,
                   let signature = try? key.sign(data, flags: flags)
@@ -224,21 +243,25 @@ public final class SSHAgentServer: @unchecked Sendable {
         }
     }
 
-    /// Este hilo es propio (no del pool de Swift Concurrency): bloquearlo esperando la UI es seguro.
+    /// Este hilo es propio (no del pool de Swift Concurrency): bloquearlo esperando la UI es
+    /// seguro. Sin respuesta en 2 minutos se niega, para no dejar la conexión colgada.
     private func waitForConfirmation(_ request: SignRequest) -> Bool {
         let semaphore = DispatchSemaphore(value: 0)
         let result = ConfirmationResult()
         let confirm = confirm
         Task {
-            result.value = await confirm(request)
+            result.set(await confirm(request))
             semaphore.signal()
         }
-        semaphore.wait()
+        guard semaphore.wait(timeout: .now() + 120) == .success else { return false }
         return result.value
     }
 
     private final class ConfirmationResult: @unchecked Sendable {
-        var value = false
+        private let lock = NSLock()
+        private var approved = false
+        var value: Bool { lock.withLock { approved } }
+        func set(_ value: Bool) { lock.withLock { approved = value } }
     }
 
     // MARK: Lectura y escritura

@@ -69,10 +69,11 @@ public struct KeyVault: Codable, Equatable, Sendable {
         guard format == Self.format, version == 1, kdf.name == "bcrypt-pbkdf" else { throw Failure.unsupported }
         guard (1...Self.maxRounds).contains(kdf.rounds), kdf.salt.count == 16 else { throw Failure.corrupted }
         let wrapping = try Self.wrappingKey(passphrase, salt: kdf.salt, rounds: kdf.rounds)
-        guard let box = try? AES.GCM.SealedBox(combined: wrappedKey),
-              let raw = try? AES.GCM.open(box, using: wrapping, authenticating: header),
-              raw.count == 32
-        else { throw Failure.wrongPassphrase }
+        guard let box = try? AES.GCM.SealedBox(combined: wrappedKey) else { throw Failure.corrupted }
+        guard let raw = try? AES.GCM.open(box, using: wrapping, authenticating: header) else {
+            throw Failure.wrongPassphrase
+        }
+        guard raw.count == 32 else { throw Failure.corrupted }
         return SymmetricKey(data: raw)
     }
 
@@ -118,7 +119,9 @@ public struct KeyVault: Codable, Equatable, Sendable {
     // MARK: Archivo
 
     public static func read(from url: URL) throws -> KeyVault {
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        guard let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int else {
+            throw Failure.corrupted
+        }
         guard size <= maxFileSize else { throw Failure.tooLarge }
         guard let vault = try? JSONDecoder().decode(KeyVault.self, from: Data(contentsOf: url)) else {
             throw Failure.corrupted
@@ -171,7 +174,8 @@ public struct KeyVault: Codable, Equatable, Sendable {
     }
 
     private static func wrappingKey(_ passphrase: String, salt: Data, rounds: UInt32) throws -> SymmetricKey {
-        SymmetricKey(data: try BcryptPBKDF.derive(passphrase: Data(passphrase.utf8), salt: salt,
+        // NFC: la misma passphrase con acentos tecleada en otro sistema (NFD) abre igual.
+        SymmetricKey(data: try BcryptPBKDF.derive(passphrase: Data(passphrase.precomposedStringWithCanonicalMapping.utf8), salt: salt,
                                                   rounds: Int(rounds), count: 32))
     }
 }
