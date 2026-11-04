@@ -20,6 +20,7 @@ enum HostEditorMode {
 /// Cómo se autentica el host; se traduce a `IdentityAgent`/`IdentityFile`/contraseña.
 enum HostAuthentication: String, CaseIterable, Identifiable {
     case bitwarden = "Agente de Bitwarden"
+    case termhub = "Agente de TermHub"
     case keyFile = "Llave específica"
     case password = "Contraseña"
     case sshDefault = "Lo que decida ssh"
@@ -43,6 +44,8 @@ struct HostEditorView: View {
     @State private var identitiesOnly = true
     @State private var password = ""
     @State private var publicKeys: [PublicKeyFile] = []
+    /// Llave del agente de TermHub fijada al host; `nil` = ssh prueba todas las del agente.
+    @State private var termHubKey: UUID?
     @State private var hasStoredPassword = false
     @State private var error: String?
 
@@ -86,6 +89,15 @@ struct HostEditorView: View {
         switch authentication {
         case .bitwarden:
             Text("ssh ofrece las llaves del agente de Bitwarden.").font(.caption).foregroundStyle(Theme.secondaryText)
+        case .termhub:
+            Picker("Llave", selection: $termHubKey) {
+                Text("Cualquiera del agente").tag(UUID?.none)
+                ForEach(store.agent.keys) { key in
+                    Text("\(key.name)  \(key.type)").tag(UUID?.some(key.id))
+                }
+            }
+            Text("Firma TermHub con llaves de su Keychain; solo funciona con la app abierta.")
+                .font(.caption).foregroundStyle(Theme.secondaryText)
         case .keyFile:
             HStack {
                 TextField("Llave", text: $identityFile, prompt: Text("~/.ssh/id_ed25519"))
@@ -147,7 +159,12 @@ struct HostEditorView: View {
             identityFile = original.identityFile ?? ""
             signWithBitwarden = original.useBitwardenAgent
             identitiesOnly = original.identityFile == nil || original.identitiesOnly
+            if original.useTermHubAgent, let path = original.identityFile,
+               let pub = PublicKeyFile.load(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)) {
+                termHubKey = store.agent.keys.first { $0.publicBlob.base64EncodedString() == pub.blob }?.id
+            }
             authentication = if original.passwordAuth { .password }
+                else if original.useTermHubAgent { .termhub }
                 else if original.identityFile != nil { .keyFile }
                 else if original.useBitwardenAgent { .bitwarden }
                 else { .sshDefault }
@@ -171,15 +188,26 @@ struct HostEditorView: View {
             error = "Elige o escribe la ruta de la llave."
             return
         }
+        // La `.pub` en ~/.ssh hace que ssh pida al agente exactamente esa llave.
+        var pinnedKey: String?
+        if authentication == .termhub, let id = termHubKey, let key = store.agent.keys.first(where: { $0.id == id }) {
+            do {
+                pinnedKey = (try store.agent.writePublicKey(key).path as NSString).abbreviatingWithTildeInPath
+            } catch {
+                self.error = "No se pudo escribir la llave pública: \(error.localizedDescription)"
+                return
+            }
+        }
         let host = ManagedHost(
             alias: alias.trimmingCharacters(in: .whitespaces),
             hostName: hostName.trimmingCharacters(in: .whitespaces),
             user: trimmedUser.isEmpty ? nil : trimmedUser,
             port: Int(trimmedPort),
             useBitwardenAgent: authentication == .bitwarden || authentication == .keyFile && signWithBitwarden,
-            identityFile: authentication == .keyFile ? trimmedKey : nil,
-            identitiesOnly: authentication == .keyFile && identitiesOnly,
-            passwordAuth: authentication == .password
+            identityFile: authentication == .keyFile ? trimmedKey : pinnedKey,
+            identitiesOnly: authentication == .keyFile && identitiesOnly || pinnedKey != nil,
+            passwordAuth: authentication == .password,
+            useTermHubAgent: authentication == .termhub
         )
         if let message = store.saveHost(host, replacing: mode.original?.alias, importing: mode.importedAlias,
                                         password: authentication == .password ? password : nil) {
