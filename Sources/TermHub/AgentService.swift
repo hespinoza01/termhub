@@ -96,6 +96,13 @@ final class AgentService: ObservableObject {
             && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
     }
 
+    /// Comentario de la llave: texto imprimible, sin controles ni saltos de línea.
+    static func isValidComment(_ comment: String) -> Bool {
+        comment.count <= 128 && comment.unicodeScalars.allSatisfy {
+            ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+        }
+    }
+
     func add(_ key: SSHKey, name: String) throws {
         guard Self.isValidName(name) else { throw AgentKeyStore.Failure.corrupted }
         try store.add(key, name: name)

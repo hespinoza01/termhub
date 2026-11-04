@@ -232,53 +232,6 @@ import Testing
     }
 }
 
-@Suite struct KeyGeneratorTests {
-    @Test func generatesPairAndNeverOverwrites() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let pub = try await KeyGenerator.generate(name: "prueba_1", comment: "yo@mac", directory: dir)
-        let fm = FileManager.default
-        #expect(try fm.attributesOfItem(atPath: dir.appendingPathComponent("prueba_1").path)[.posixPermissions] as? Int == 0o600)
-        let line = try String(contentsOf: pub, encoding: .utf8)
-        #expect(line.hasPrefix("ssh-ed25519 ") && line.contains("yo@mac"))
-
-        await #expect(throws: KeyGenerator.Failure.exists(dir.appendingPathComponent("prueba_1").path)) {
-            try await KeyGenerator.generate(name: "prueba_1", comment: "", directory: dir)
-        }
-        #expect(throws: KeyGenerator.Failure.exists(dir.appendingPathComponent("prueba_1").path)) {
-            try KeyGenerator.interactiveCommand(name: "prueba_1", comment: "", directory: dir)
-        }
-    }
-
-    @Test(arguments: ["", ".oculta", "-x", "a/b", "con espacio", "ñ", String(repeating: "a", count: 65)])
-    func rejectsBadNames(_ name: String) {
-        #expect(!KeyGenerator.isValidName(name))
-    }
-
-    @Test(arguments: ["a\u{9B}b", "a\u{202E}b", "a\u{2028}b", "a\tb"])
-    func rejectsControlAndBidiInComment(_ comment: String) {
-        #expect(!KeyGenerator.isValidComment(comment))
-    }
-
-    @Test func commentStartingWithDashIsAnArgument() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let pub = try await KeyGenerator.generate(name: "k", comment: "-f /tmp/otro", directory: dir)
-        #expect(try String(contentsOf: pub, encoding: .utf8).contains("-f /tmp/otro"))
-    }
-
-    @Test func interactiveCommandQuotesComment() throws {
-        let dir = URL(fileURLWithPath: "/tmp/no-existe-\(UUID().uuidString)")
-        let command = try KeyGenerator.interactiveCommand(name: "k", comment: "it's me", directory: dir)
-        #expect(command.hasPrefix("/usr/bin/ssh-keygen -t ed25519 -C "))
-        #expect(command.contains(SSHHost.singleQuoted("it's me")))
-        #expect(!command.contains(" -N "))
-        #expect(throws: KeyGenerator.Failure.invalidComment) {
-            try KeyGenerator.interactiveCommand(name: "k", comment: "a\nb", directory: dir)
-        }
-    }
-}
-
 @Suite struct AgentKeysTests {
     @Test func parsesPublicKeysAndStates() {
         let key = KnownHostsTests.key

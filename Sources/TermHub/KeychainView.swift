@@ -3,12 +3,13 @@ import SwiftUI
 import TermHubCore
 
 /// Sección "Llavero": llaves del agente de Bitwarden, contraseñas guardadas en el
-/// Keychain y llaves en disco (`~/.ssh/*.pub`).
+/// Keychain y llaves del agente propio de TermHub (también en el Keychain).
 struct KeychainView: View {
+    @EnvironmentObject private var store: SessionStore
     enum Tab: String, CaseIterable, Identifiable {
         case agent = "Agente Bitwarden"
         case passwords = "Contraseñas"
-        case disk = "Llaves en disco"
+        case termhub = "Llaves de TermHub"
         var id: String { rawValue }
     }
 
@@ -27,7 +28,7 @@ struct KeychainView: View {
             switch tab {
             case .agent: AgentKeysPane()
             case .passwords: PasswordsPane()
-            case .disk: DiskKeysPane()
+            case .termhub: TermHubKeysPane(agent: store.agent)
             }
         }
     }
@@ -38,6 +39,7 @@ struct KeychainView: View {
 /// Una llave pública en `~/.ssh`: la privada al lado (si existe) o solo la pública de
 /// una llave del agente (ssh firma con la del agente que coincida).
 struct PublicKeyFile: Identifiable, Hashable {
+    static let sshDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
     var id: String { url.path }
     let url: URL
     let type: String
@@ -50,7 +52,7 @@ struct PublicKeyFile: Identifiable, Hashable {
     var displayPath: String { (url.path as NSString).abbreviatingWithTildeInPath }
     var hasPrivateKey: Bool { FileManager.default.fileExists(atPath: url.deletingPathExtension().path) }
 
-    static func list(in directory: URL = KeyGenerator.defaultDirectory) -> [PublicKeyFile] {
+    static func list(in directory: URL = PublicKeyFile.sshDirectory) -> [PublicKeyFile] {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         return files.filter { $0.pathExtension == "pub" }.compactMap(load).sorted { $0.name < $1.name }
     }
@@ -178,7 +180,7 @@ private struct AgentKeysPane: View {
         let short = String(key.fingerprint.dropFirst(7).prefix(8))
             .map { $0.isLetter || $0.isNumber ? $0 : "_" }
         let name = "bitwarden-" + (base.isEmpty ? "" : base + "-") + String(short)
-        let url = KeyGenerator.defaultDirectory.appendingPathComponent(name + ".pub")
+        let url = PublicKeyFile.sshDirectory.appendingPathComponent(name + ".pub")
         guard !FileManager.default.fileExists(atPath: url.path) else {
             notice = "Ya existe \((url.path as NSString).abbreviatingWithTildeInPath)."
             return
@@ -268,94 +270,388 @@ private struct PasswordsPane: View {
 
 // MARK: - Llaves en disco
 
-private struct DiskKeysPane: View {
+// MARK: - Llaves de TermHub
+
+private struct TermHubKeysPane: View {
     @EnvironmentObject private var store: SessionStore
-    @State private var keys: [PublicKeyFile] = []
-    @State private var name = "id_ed25519_termhub"
-    @State private var comment = ""
-    @State private var withPassphrase = true
+    @ObservedObject var agent: AgentService
+    @State private var name = "termhub"
+    @State private var comment = NSUserName() + "@" + (Host.current().localizedName ?? "mac")
+    @State private var kind = SSHKey.Kind.ed25519
+    @State private var busy = false
     @State private var message: String?
+    @State private var deleting: StoredKey?
+    @State private var passphrasePrompt: PassphrasePrompt?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("Lo recomendado es crear las llaves en Bitwarden: una llave en disco es un secreto en este Mac.",
-                  systemImage: "exclamationmark.triangle")
-                .font(.callout).foregroundStyle(.orange)
+            status
             generator
             if let message { Text(message).font(.callout).foregroundStyle(Theme.secondaryText) }
-            ScrollView {
-                LazyVStack(spacing: 8) {
-                    ForEach(keys) { key in
-                        KeyRow(title: key.displayPath, subtitle: "\(key.type)  \(key.fingerprint)",
-                               detail: [key.comment, key.hasPrivateKey ? nil : "solo pública (llave de agente)"]
-                                   .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
-                               icon: key.hasPrivateKey ? "key.fill" : "key")
-                            .contextMenu { menu(for: key) }
+            if let error = agent.lastError { Text(error).font(.callout).foregroundStyle(.red) }
+            if agent.keys.isEmpty {
+                ContentUnavailableView("Sin llaves", systemImage: "key",
+                                       description: Text("Genera una o importa un archivo de llave de OpenSSH."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(agent.keys) { key in
+                            KeyRow(title: key.name, subtitle: "\(key.type)  \(key.fingerprint)",
+                                   detail: [key.comment, key.confirm ? "confirma cada uso" : "sin confirmación"]
+                                       .filter { !$0.isEmpty }.joined(separator: " · "),
+                                   icon: "key.fill")
+                                .contextMenu { menu(for: key) }
+                        }
                     }
                 }
             }
+            backup
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 20)
-        .onAppear(perform: reload)
+        .onAppear { agent.reload() }
+        .confirmationDialog("¿Borrar la llave «\(deleting?.name ?? "")»?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            Button("Borrar del Keychain", role: .destructive) {
+                if let deleting { agent.delete(deleting) }
+            }
+        } message: {
+            Text("Se borra la privada de este Mac. Solo podrás recuperarla desde un respaldo o un archivo exportado.")
+        }
+        .sheet(item: $passphrasePrompt) { prompt in
+            PassphraseSheet(prompt: prompt) { passphrase in
+                passphrasePrompt = nil
+                if let passphrase { prompt.action(passphrase) }
+            }
+        }
+    }
+
+    private var status: some View {
+        HStack(spacing: 8) {
+            switch agent.status {
+            case .running:
+                Label("Agente activo en \(ManagedHost.termHubAgent)", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .stopped:
+                Label("Agente detenido", systemImage: "pause.circle").foregroundStyle(Theme.secondaryText)
+            case .failed(let reason):
+                Label(reason, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            Spacer()
+            Text("Las privadas viven en el Keychain de este Mac; solo funcionan con TermHub abierto.")
+                .foregroundStyle(Theme.secondaryText)
+        }
+        .font(.callout)
     }
 
     private var generator: some View {
         HStack(spacing: 8) {
-            TextField("Nombre", text: $name).frame(width: 180)
-            TextField("Comentario (usuario@equipo)", text: $comment).frame(width: 200)
-            Toggle("Con passphrase", isOn: $withPassphrase)
-            Button("Generar ed25519", action: generate).buttonStyle(.borderedProminent).tint(Theme.accent)
+            TextField("Nombre", text: $name).frame(width: 150)
+            TextField("Comentario", text: $comment).frame(width: 200)
+            Picker("", selection: $kind) {
+                Text("ed25519").tag(SSHKey.Kind.ed25519)
+                Text("ECDSA P-256").tag(SSHKey.Kind.ecdsaP256)
+                Text("RSA 3072").tag(SSHKey.Kind.rsa)
+            }
+            .labelsHidden().frame(width: 130)
+            Button("Generar", action: generate).buttonStyle(.borderedProminent).tint(Theme.accent).disabled(busy)
+            Button("Importar archivo…", action: importFile).disabled(busy)
+            if busy { ProgressView().controlSize(.small) }
         }
         .textFieldStyle(.roundedBorder)
     }
 
     @ViewBuilder
-    private func menu(for key: PublicKeyFile) -> some View {
-        Button("Copiar llave pública") {
-            copyToPasteboard([key.type, key.blob, key.comment].filter { !$0.isEmpty }.joined(separator: " "))
-        }
+    private func menu(for key: StoredKey) -> some View {
+        Button("Copiar llave pública") { copyToPasteboard(key.publicKeyLine) }
         Button("Copiar huella") { copyToPasteboard(key.fingerprint) }
+        Button(key.confirm ? "No pedir confirmación" : "Pedir confirmación en cada uso") {
+            agent.setConfirm(key, !key.confirm)
+        }
         Menu("Copiar al servidor (ssh-copy-id)") {
             ForEach(store.hosts, id: \.alias) { host in
-                Button(host.alias) { store.copyPublicKey(key.url, to: host.alias) }
+                Button(host.alias) { copy(key, to: host.alias) }
+            }
+        }
+        Button("Exportar archivo OpenSSH…") { export(key) }
+        Divider()
+        Button("Borrar…", role: .destructive) { deleting = key }
+    }
+
+    // MARK: Acciones
+
+    private func generate() {
+        let name = name.trimmingCharacters(in: .whitespaces), comment = comment, kind = kind
+        guard AgentService.isValidName(name) else {
+            message = "Nombre inválido: letras, números, punto, guion y guion bajo; sin empezar con punto o guion."
+            return
+        }
+        guard AgentService.isValidComment(comment) else {
+            message = "El comentario no puede tener caracteres de control."
+            return
+        }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                let key = try await Task.detached { try SSHKey.generate(kind, comment: comment) }.value
+                try agent.add(key, name: name)
+                message = "Llave «\(name)» creada. Cópiala al servidor desde su menú."
+            } catch {
+                message = "No se pudo crear la llave: \(error)"
             }
         }
     }
 
-    private func reload() { keys = PublicKeyFile.list() }
-
-    private func generate() {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = PublicKeyFile.sshDirectory
+        panel.showsHiddenFiles = true
+        panel.message = "Elige una llave privada de OpenSSH (p. ej. ~/.ssh/id_ed25519)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024,
+              let text = try? String(contentsOf: url, encoding: .utf8)
+        else {
+            message = "No parece un archivo de llave."
+            return
+        }
+        let base = url.lastPathComponent.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
+        let name = AgentService.isValidName(base) ? base : "importada"
         do {
-            if withPassphrase {
-                // ssh-keygen pide la passphrase en la terminal: nunca pasa por la app.
-                store.runInNewTab(title: "ssh-keygen \(trimmed)",
-                                  command: try KeyGenerator.interactiveCommand(name: trimmed, comment: comment))
-                message = "Escribe la passphrase en la pestaña nueva; luego vuelve y recarga esta lista."
-            } else {
-                Task {
-                    do {
-                        let pub = try await KeyGenerator.generate(name: trimmed, comment: comment)
-                        message = "Creada \((pub.path as NSString).abbreviatingWithTildeInPath)."
-                        reload()
-                    } catch {
-                        message = describe(error)
-                    }
+            if try OpenSSHKeyFile.isEncrypted(text) {
+                passphrasePrompt = PassphrasePrompt(title: "Passphrase de \(url.lastPathComponent)", confirm: false) {
+                    finishImport(text, passphrase: $0, name: name)
                 }
+            } else {
+                finishImport(text, passphrase: nil, name: name)
             }
         } catch {
             message = describe(error)
         }
     }
 
+    private func finishImport(_ text: String, passphrase: String?, name: String) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                // bcrypt_pbkdf tarda: fuera del hilo principal.
+                let key = try await Task.detached { try OpenSSHKeyFile.parse(text, passphrase: passphrase) }.value
+                guard !agent.keys.contains(where: { $0.publicBlob == key.publicBlob }) else {
+                    message = "Esa llave ya está en TermHub."
+                    return
+                }
+                try agent.add(key, name: name)
+                message = "Llave «\(name)» importada. Si el original no te hace falta, puedes borrar el archivo."
+            } catch {
+                message = describe(error)
+            }
+        }
+    }
+
+    private func export(_ stored: StoredKey) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = stored.name
+        panel.message = "El archivo queda cifrado con la passphrase que elijas."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        passphrasePrompt = PassphrasePrompt(title: "Passphrase para el archivo exportado", confirm: true) { passphrase in
+            let store = agent.store
+            busy = true
+            Task {
+                defer { busy = false }
+                do {
+                    let text = try await Task.detached {
+                        try OpenSSHKeyFile.serialize(store.privateKey(stored.id), passphrase: passphrase)
+                    }.value
+                    try Data(text.utf8).write(to: url, options: .atomic)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                    message = "Exportada a \((url.path as NSString).abbreviatingWithTildeInPath)."
+                } catch {
+                    message = "No se pudo exportar: \(error)"
+                }
+            }
+        }
+    }
+
+    private func copy(_ stored: StoredKey, to alias: String) {
+        do {
+            store.copyPublicKey(try agent.writePublicKey(stored), to: alias, force: true)
+        } catch {
+            message = "No se pudo escribir la llave pública: \(error)"
+        }
+    }
+
     private func describe(_ error: any Error) -> String {
-        switch error as? KeyGenerator.Failure {
-        case .invalidName: "Nombre inválido: letras, números, punto, guion y guion bajo; sin empezar con punto o guion."
-        case .invalidComment: "El comentario no puede tener caracteres de control."
-        case .exists(let path): "Ya existe \((path as NSString).abbreviatingWithTildeInPath): TermHub no la sobrescribe."
-        case .failed(let message): message
-        case nil: error.localizedDescription
+        switch error {
+        case OpenSSHKeyFile.Failure.wrongPassphrase: "Passphrase incorrecta."
+        case OpenSSHKeyFile.Failure.notOpenSSH: "No es una llave privada de OpenSSH (-----BEGIN OPENSSH PRIVATE KEY-----)."
+        case OpenSSHKeyFile.Failure.unsupportedCipher(let cipher): "Cifrado no soportado: \(cipher)."
+        case SSHKey.Failure.weakKey: "Llave RSA de menos de 2048 bits: genera una nueva."
+        case SSHKey.Failure.unsupportedType(let type): "Tipo de llave no soportado: \(type)."
+        default: "No se pudo leer la llave: \(error)"
+        }
+    }
+
+    // MARK: Respaldo
+
+    private var backup: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                if let folder = agent.backupFolder {
+                    Text("Carpeta: \((folder.path as NSString).abbreviatingWithTildeInPath)")
+                        .font(.callout).textSelection(.enabled)
+                    Text(agent.lastBackup.map { "Último respaldo: \($0)" } ?? "Aún sin respaldo en esta sesión.")
+                        .font(.caption).foregroundStyle(Theme.secondaryText)
+                } else {
+                    Text("Sin respaldo. Elige una carpeta de OneDrive, Google Drive o iCloud Drive: se guarda un "
+                         + "archivo cifrado (\(KeyVault.fileName)) cada vez que cambian tus llaves.")
+                        .font(.callout).foregroundStyle(Theme.secondaryText)
+                }
+                HStack {
+                    Button(agent.backupFolder == nil ? "Elegir carpeta…" : "Cambiar carpeta…", action: chooseFolder)
+                    if agent.backupFolder != nil {
+                        Button("Respaldar ahora") { agent.scheduleBackup() }
+                        Button("Desactivar") { agent.disableBackup() }
+                    }
+                    Spacer()
+                    Button("Restaurar…", action: restore)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        } label: {
+            Label("Respaldo cifrado", systemImage: "externaldrive.badge.icloud")
+        }
+    }
+
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/CloudStorage")
+        panel.message = "Carpeta sincronizada donde guardar \(KeyVault.fileName)."
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        let configure: (String?) -> Void = { passphrase in
+            do {
+                try agent.configureBackup(folder: folder, passphrase: passphrase)
+                message = "Respaldo configurado. Guarda la passphrase en Bitwarden: sin ella el respaldo no sirve."
+            } catch {
+                message = "No se pudo guardar la passphrase: \(error)"
+            }
+        }
+        if agent.hasBackupPassphrase {
+            configure(nil)
+        } else {
+            passphrasePrompt = PassphrasePrompt(title: "Passphrase del respaldo", confirm: true, offerGenerator: true) {
+                configure($0)
+            }
+        }
+    }
+
+    private func restore() {
+        let panel = NSOpenPanel()
+        panel.allowsOtherFileTypes = true
+        panel.directoryURL = agent.backupFolder
+        panel.message = "Elige \(KeyVault.fileName)."
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        passphrasePrompt = PassphrasePrompt(title: "Passphrase del respaldo", confirm: false) { passphrase in
+            busy = true
+            Task {
+                defer { busy = false }
+                do {
+                    let added = try await agent.restore(from: file, passphrase: passphrase)
+                    message = added == 0 ? "Todas las llaves del respaldo ya estaban." : "Restauradas \(added) llave(s)."
+                } catch KeyVault.Failure.wrongPassphrase {
+                    message = "Passphrase incorrecta."
+                } catch {
+                    message = "No se pudo restaurar: \(error)"
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Passphrase
+
+struct PassphrasePrompt: Identifiable {
+    let id = UUID()
+    let title: String
+    /// Pide escribirla dos veces (al crear algo nuevo).
+    let confirm: Bool
+    var offerGenerator = false
+    let action: (String) -> Void
+}
+
+private struct PassphraseSheet: View {
+    let prompt: PassphrasePrompt
+    let done: (String?) -> Void
+    @State private var passphrase = ""
+    @State private var repeated = ""
+    @State private var generated = false
+    @State private var error: String?
+
+    private var valid: Bool {
+        !passphrase.isEmpty && (!prompt.confirm || generated || passphrase == repeated)
+            && (!prompt.confirm || passphrase.count >= 12)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(prompt.title).font(.headline)
+            if generated {
+                // Visible para copiarla a Bitwarden antes de continuar.
+                Text(passphrase).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                Text("Cópiala a Bitwarden ahora: TermHub no la volverá a mostrar.")
+                    .font(.caption).foregroundStyle(.orange)
+            } else {
+                SecureField("Passphrase", text: $passphrase)
+                if prompt.confirm {
+                    SecureField("Repetir passphrase", text: $repeated)
+                    Text("Mínimo 12 caracteres. Si la pierdes, el archivo no se puede abrir.")
+                        .font(.caption).foregroundStyle(Theme.secondaryText)
+                }
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack {
+                if prompt.offerGenerator && !generated {
+                    Button("Generar con Bitwarden", action: generate)
+                }
+                Spacer()
+                Button("Cancelar") { done(nil) }.keyboardShortcut(.cancelAction)
+                Button("Aceptar") { done(passphrase) }.keyboardShortcut(.defaultAction).disabled(!valid)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    /// `bw generate` no necesita sesión de Bitwarden.
+    private func generate() {
+        Task {
+            let text = await Task.detached { () -> String? in
+                let process = Process()
+                // Shell de login: `bw` suele vivir en un PATH de nvm/Homebrew que la app no hereda.
+                // El comando es fijo, sin datos del usuario.
+                process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                process.arguments = ["-lc", "bw generate -p --words 6 --separator - -c --includeNumber"]
+                let output = Pipe()
+                process.standardOutput = output
+                process.standardError = FileHandle.nullDevice
+                guard (try? process.run()) != nil else { return nil }
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                guard process.terminationStatus == 0 else { return nil }
+                return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }.value
+            guard let text, text.count >= 12 else {
+                error = "No se pudo usar bw generate (¿está instalado el CLI de Bitwarden?)."
+                return
+            }
+            passphrase = text
+            generated = true
         }
     }
 }
