@@ -77,7 +77,22 @@ public struct RemoteFileSystem: FileSystem {
         let data = try await read(path, limit: Self.copyLimit)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: target, options: .atomic)
+        try Self.quarantine(target)
         return target
+    }
+
+    /// Marca la copia como descargada (`com.apple.quarantine`): Gatekeeper y las apps
+    /// tratan lo que mandó el servidor como cualquier archivo bajado de internet.
+    static func quarantine(_ url: URL) throws {
+        #if os(macOS)
+        var url = url
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            "LSQuarantineAgentName": "TermHub",
+            "LSQuarantineType": "LSQuarantineTypeOtherDownload",
+        ]
+        try url.setResourceValues(values)
+        #endif
     }
 
     // MARK: - Scripts

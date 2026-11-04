@@ -11,12 +11,15 @@ final class TerminalSession: Identifiable {
     let terminal: TerminalViewState
     let isLocal: Bool
     let explorer: FileExplorerModel
+    private let clipboardGuard: ClipboardGuard
 
     /// `fileSystem`: el del explorador; local si `command` es nil.
     init(title: String, command: String?, fileSystem: (any FileSystem)?, controller: TerminalController) {
         self.title = title
         isLocal = command == nil
         terminal = TerminalViewState(controller: controller)
+        clipboardGuard = ClipboardGuard(tabTitle: title)
+        terminal.onClipboardConfirmationRequest = { [clipboardGuard] in clipboardGuard.handle($0) }
         explorer = FileExplorerModel(fileSystem: command == nil ? LocalFileSystem() : fileSystem, terminal: terminal)
         terminal.configuration = TerminalSurfaceOptions(
             backend: .exec,
@@ -101,6 +104,8 @@ final class SessionStore: ObservableObject {
             // Los servidores remotos no tienen el terminfo `xterm-ghostty`; sin esto
             // zsh/readline redibujan mal la línea y el texto aparece duplicado.
             .custom("term", "xterm-256color")
+            // Un servidor no reemplaza el portapapeles sin preguntar (OSC 52); ver ClipboardGuard.
+            .custom("clipboard-write", "ask")
             .unbindingAppShortcuts()
     )
 

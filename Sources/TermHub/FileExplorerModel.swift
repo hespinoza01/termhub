@@ -76,7 +76,12 @@ final class FileExplorerModel: ObservableObject {
     // MARK: - Navegación
 
     private func terminalDidChangeDirectory(_ path: String?) {
-        guard let path, !path.isEmpty else { return }
+        guard let reported = path, !reported.isEmpty else { return }
+        // Se lista exactamente lo que se validó: con `a/../b` crudo el kernel recorrería `a`.
+        let path = FilePaths.normalized(reported)
+        // En local, OSC 7 puede venir de cualquier salida (un ssh anidado, un `cat`):
+        // solo cuenta si un shell de la app está de verdad en esa carpeta.
+        if !isRemote, !LocalProcesses.matches(path, anyOf: LocalProcesses.workingDirectories()) { return }
         terminalDirectory = path
         if followsTerminal, isVisible { load(path) }
     }
@@ -230,6 +235,7 @@ final class FileExplorerModel: ObservableObject {
     /// En remoto se descarga una copia a la caché: lo que se edite ahí no se sube.
     func openWithDefaultApp(_ entry: FileEntry) {
         guard let fileSystem else { return }
+        if isRemote, !OpenPolicy.isInert(fileNamed: entry.name), !confirmOpening(entry) { return }
         Task {
             do {
                 let url = try await fileSystem.localCopy(of: entry.path)
@@ -239,6 +245,19 @@ final class FileExplorerModel: ObservableObject {
                 self.error = (error as? FileSystemError)?.message ?? error.localizedDescription
             }
         }
+    }
+
+    /// El servidor eligió el tipo: algunos ejecutan algo al abrirse.
+    private func confirmOpening(_ entry: FileEntry) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "¿Abrir \(entry.name) con la app por defecto?"
+        alert.informativeText = "Viene del servidor y no es un documento de texto, imagen o PDF. "
+            + "Algunos tipos (.terminal, .command, .jar, .fileloc) ejecutan acciones al abrirse. "
+            + "Ábrelo solo si confías en el servidor."
+        alert.addButton(withTitle: "Cancelar")
+        alert.addButton(withTitle: "Abrir")
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     func focusTerminal() {
