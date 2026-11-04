@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Archivo de llave privada `openssh-key-v1` (el de `ssh-keygen`), con una sola llave.
 /// Ver PROTOCOL.key de OpenSSH.
@@ -111,11 +112,35 @@ public enum OpenSSHKeyFile {
         }
     }
 
+    /// Rondas de `ssh-keygen` por defecto. Más rondas hacen más lento adivinar la passphrase.
+    public static let defaultRounds = 16
+
+    /// Solo `aes256-ctr` + `bcrypt` (lo que usa `ssh-keygen` por defecto).
     static func decrypt(_ envelope: Envelope, passphrase: String) throws -> Data {
-        throw Failure.unsupportedCipher(envelope.cipher)
+        guard envelope.cipher == "aes256-ctr" else { throw Failure.unsupportedCipher(envelope.cipher) }
+        guard envelope.kdf == "bcrypt" else { throw Failure.unsupportedCipher(envelope.kdf) }
+        var options = SSHWireReader(envelope.kdfOptions)
+        guard let salt = try? options.string(), let rounds = try? options.uint32(), options.isAtEnd,
+              (1...100_000).contains(rounds), envelope.section.count % 16 == 0
+        else { throw Failure.malformed }
+        let (key, iv) = try keyAndIV(passphrase, salt: salt, rounds: Int(rounds))
+        return try AESCTR.apply(key: key, iv: iv, to: envelope.section)
     }
 
-    static func encrypt(_ envelope: Envelope, passphrase: String) throws -> Envelope {
-        throw Failure.unsupportedCipher("aes256-ctr")
+    static func encrypt(_ envelope: Envelope, passphrase: String, rounds: Int = defaultRounds) throws -> Envelope {
+        var salt = Data(count: 16)
+        guard salt.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }) == errSecSuccess
+        else { throw Failure.malformed }
+        var options = SSHWireWriter()
+        options.string(salt)
+        options.uint32(UInt32(rounds))
+        let (key, iv) = try keyAndIV(passphrase, salt: salt, rounds: rounds)
+        return Envelope(cipher: "aes256-ctr", kdf: "bcrypt", kdfOptions: options.data, publicBlob: envelope.publicBlob,
+                        section: try AESCTR.apply(key: key, iv: iv, to: envelope.section))
+    }
+
+    private static func keyAndIV(_ passphrase: String, salt: Data, rounds: Int) throws -> (Data, Data) {
+        let material = try BcryptPBKDF.derive(passphrase: Data(passphrase.utf8), salt: salt, rounds: rounds, count: 48)
+        return (material.prefix(32), material.suffix(16))
     }
 }
