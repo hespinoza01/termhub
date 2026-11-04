@@ -131,6 +131,7 @@ final class SessionStore: ObservableObject {
             sshDirectory: sshDirectory)
         sync()
         reloadHosts()
+        agent.start()
     }
 
     /// Al abrir la ventana se empieza en una terminal local; Hosts queda en su pestaña fija.
@@ -223,6 +224,8 @@ final class SessionStore: ObservableObject {
 
     /// Contraseñas de hosts en el Keychain; la BD solo dice cuáles la usan.
     let keychain = KeychainStore()
+    /// Agente SSH propio (llaves en el Keychain); vive mientras la app está abierta.
+    let agent = AgentService()
 
     /// Borra la contraseña guardada y el host vuelve a autenticarse como ssh decida.
     func removePassword(for alias: String) {
@@ -237,11 +240,12 @@ final class SessionStore: ObservableObject {
         start(title: title, command: command)
     }
 
-    /// `ssh-copy-id` de una llave pública a un host conocido.
-    func copyPublicKey(_ publicKey: URL, to alias: String) {
+    /// `ssh-copy-id` de una llave pública a un host conocido. `force` (`-f`) omite la
+    /// prueba previa con la privada, que no existe en disco para llaves de agente.
+    func copyPublicKey(_ publicKey: URL, to alias: String, force: Bool = false) {
         guard SSHHost(alias: alias).isSafeAlias else { return }
         runInNewTab(title: "ssh-copy-id \(alias)",
-                    command: "/usr/bin/ssh-copy-id -i \(ShellEscape.escape(publicKey.path)) -- \(alias)")
+                    command: "/usr/bin/ssh-copy-id \(force ? "-f " : "")-i \(ShellEscape.escape(publicKey.path)) -- \(alias)")
     }
 
     // MARK: - Biblioteca

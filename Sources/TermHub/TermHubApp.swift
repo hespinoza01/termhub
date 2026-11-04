@@ -83,6 +83,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Cierra el socket del agente para que `~/.termhub/agent.sock` no quede huérfano.
+    func applicationWillTerminate(_ notification: Notification) {
+        store?.agent.stop()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitConfirmed || store?.confirmQuit() != false { return .terminateNow }
         return .terminateCancel
