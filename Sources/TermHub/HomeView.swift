@@ -14,6 +14,8 @@ struct HomeView: View {
                     HostsView()
                 case .knownHosts:
                     KnownHostsView()
+                case .keychain:
+                    KeychainView()
                 default:
                     PlaceholderSection(section: store.section)
                 }
