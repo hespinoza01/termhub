@@ -92,6 +92,42 @@ import Testing
         #expect(!password.contains("IdentitiesOnly") && !password.contains("IdentityAgent"))
     }
 
+    @Test func v3AddsTermHubAgentAndEmitsIt() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("termhub.sqlite")
+        do {
+            let queue = try DatabaseQueue(path: url.path)
+            try TermHubDatabase.migrator.migrate(queue, upTo: "v2")
+            try queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO host (id, alias, host_name, use_bitwarden_agent, password_auth, created_at, updated_at)
+                    VALUES ('1', 'nas', '10.0.0.9', 0, 1, 'x', 'x')
+                    """)
+            }
+            try queue.close()
+        }
+        let database = try TermHubDatabase.open(at: url)
+        #expect(try database.snapshot().hosts == [
+            ManagedHost(alias: "nas", hostName: "10.0.0.9", useBitwardenAgent: false, passwordAuth: true),
+        ])
+
+        let host = ManagedHost(alias: "own", hostName: "h", useBitwardenAgent: false,
+                               identityFile: "~/.ssh/termhub-own.pub", identitiesOnly: true, useTermHubAgent: true)
+        try database.upsertHost(host, replacing: nil, externalAliases: [])
+        #expect(try database.snapshot().hosts.first { $0.alias == "own" } == host)
+        #expect(host.block.contains("  IdentityAgent \(ManagedHost.termHubAgent)"))
+        #expect(ManagedHostsFile.parse(ManagedHostsFile.render([host])) == [host])
+
+        let both = ManagedHost(alias: "x", hostName: "h", useBitwardenAgent: true, useTermHubAgent: true)
+        #expect(throws: ManagedHost.Invalid.twoAgents) { try both.validate() }
+        #expect(throws: ManagedHost.Invalid.twoAgents) { try database.upsertHost(both, replacing: nil, externalAliases: []) }
+        #expect(throws: (any Error).self) {
+            try database.writer.write { try $0.execute(sql: "UPDATE host SET use_termhub_agent = 2") }
+        }
+    }
+
     @Test func parseReadsBackIdentity() {
         let hosts = [
             ManagedHost(alias: "git", hostName: "gitlab.com", identityFile: "~/.ssh/gitlab.pub", identitiesOnly: true),
