@@ -44,6 +44,9 @@ CREATE TABLE host (
     identity_file       TEXT,            -- IdentityFile: ruta absoluta o ~/..., sin espacios
     identities_only     INTEGER NOT NULL DEFAULT 0 CHECK (identities_only IN (0, 1)),
     password_auth       INTEGER NOT NULL DEFAULT 0 CHECK (password_auth IN (0, 1)),
+    -- v3: agente SSH propio de TermHub (IdentityAgent ~/.termhub/agent.sock).
+    -- Nunca junto con use_bitwarden_agent = 1. Las llaves viven en el Keychain, no aquí.
+    use_termhub_agent   INTEGER NOT NULL DEFAULT 0 CHECK (use_termhub_agent IN (0, 1)),
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     deleted_at          TEXT
@@ -75,6 +78,7 @@ Las migraciones las aplica GRDB y quedan registradas en su tabla `grdb_migration
 |---|---|
 | `v1` | Tablas iniciales. |
 | `v2` | `host.identity_file`, `host.identities_only` y `host.password_auth` (solo `ADD COLUMN` con default). |
+| `v3` | `host.use_termhub_agent` (solo `ADD COLUMN` con default). |
 
 Otro cliente puede leer esa tabla para saber la versión del esquema; no debe modificarla.
 

@@ -18,11 +18,16 @@ public struct ManagedHost: Equatable, Sendable {
     public var identitiesOnly: Bool
     /// Contraseña guardada en el Keychain y entregada por el askpass de TermHub.
     public var passwordAuth: Bool
+    /// Firma con el agente SSH propio de TermHub (llaves en el Keychain). Excluye a Bitwarden.
+    public var useTermHubAgent: Bool
 
     public static let bitwardenAgent = "~/Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock"
+    /// Sin espacios: va sin comillas en `IdentityAgent`.
+    public static let termHubAgent = "~/.termhub/agent.sock"
 
     public init(alias: String, hostName: String, user: String? = nil, port: Int? = nil, useBitwardenAgent: Bool = true,
-                identityFile: String? = nil, identitiesOnly: Bool = false, passwordAuth: Bool = false) {
+                identityFile: String? = nil, identitiesOnly: Bool = false, passwordAuth: Bool = false,
+                useTermHubAgent: Bool = false) {
         self.alias = alias
         self.hostName = hostName
         self.user = user
@@ -31,10 +36,13 @@ public struct ManagedHost: Equatable, Sendable {
         self.identityFile = identityFile
         self.identitiesOnly = identitiesOnly
         self.passwordAuth = passwordAuth
+        self.useTermHubAgent = useTermHubAgent
     }
 
     public enum Invalid: Error, Equatable {
         case alias, hostName, user, port, identityFile
+        /// `IdentityAgent` admite uno solo.
+        case twoAgents
     }
 
     /// Cada valor termina dentro de un archivo de ssh_config: sin espacios,
@@ -45,6 +53,7 @@ public struct ManagedHost: Equatable, Sendable {
         if let user { guard Self.isSafe(user, extra: "._-") else { throw Invalid.user } }
         if let port { guard (1...65535).contains(port) else { throw Invalid.port } }
         if let identityFile { guard Self.isSafeIdentityFile(identityFile) else { throw Invalid.identityFile } }
+        guard !(useBitwardenAgent && useTermHubAgent) else { throw Invalid.twoAgents }
     }
 
     /// Ruta absoluta o bajo `~/`, sin espacios ni comillas (va sin comillas en ssh_config)
@@ -64,6 +73,7 @@ public struct ManagedHost: Equatable, Sendable {
         if let user { lines.append("  User \(user)") }
         if let port { lines.append("  Port \(port)") }
         if useBitwardenAgent { lines.append("  IdentityAgent \(Self.bitwardenAgent)") }
+        if useTermHubAgent { lines.append("  IdentityAgent \(Self.termHubAgent)") }
         if let identityFile { lines.append("  IdentityFile \(identityFile)") }
         if identitiesOnly {
             lines.append("  IdentitiesOnly yes")
@@ -170,7 +180,9 @@ public struct ManagedHostsFile: Sendable {
             case "hostname": hosts[hosts.count - 1].hostName = value
             case "user": hosts[hosts.count - 1].user = value
             case "port": hosts[hosts.count - 1].port = Int(value)
-            case "identityagent": hosts[hosts.count - 1].useBitwardenAgent = value == ManagedHost.bitwardenAgent
+            case "identityagent":
+                hosts[hosts.count - 1].useBitwardenAgent = value == ManagedHost.bitwardenAgent
+                hosts[hosts.count - 1].useTermHubAgent = value == ManagedHost.termHubAgent
             case "identityfile": hosts[hosts.count - 1].identityFile = value
             case "identitiesonly": hosts[hosts.count - 1].identitiesOnly = value.lowercased() == "yes"
             case "preferredauthentications": hosts[hosts.count - 1].passwordAuth = value.hasPrefix("password")

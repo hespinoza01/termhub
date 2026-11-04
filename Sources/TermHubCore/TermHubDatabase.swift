@@ -115,6 +115,12 @@ public final class TermHubDatabase: Sendable {
                 ALTER TABLE host ADD COLUMN password_auth INTEGER NOT NULL DEFAULT 0 CHECK (password_auth IN (0, 1));
                 """)
         }
+        // Agente SSH propio de TermHub. Igual que v2: una columna con default.
+        migrator.registerMigration("v3") { db in
+            try db.execute(sql: """
+                ALTER TABLE host ADD COLUMN use_termhub_agent INTEGER NOT NULL DEFAULT 0 CHECK (use_termhub_agent IN (0, 1));
+                """)
+        }
         return migrator
     }
 
@@ -146,14 +152,15 @@ public final class TermHubDatabase: Sendable {
                     os: os.flatMap(HostOS.init(rawValue:)))
             }
             let hosts = try Row.fetchAll(db, sql: """
-                SELECT alias, host_name, user, port, use_bitwarden_agent, identity_file, identities_only, password_auth
+                SELECT alias, host_name, user, port, use_bitwarden_agent, identity_file, identities_only, password_auth,
+                       use_termhub_agent
                 FROM host WHERE deleted_at IS NULL ORDER BY created_at, rowid
                 """).map { row in
                 ManagedHost(
                     alias: row["alias"], hostName: row["host_name"], user: row["user"],
                     port: row["port"], useBitwardenAgent: row["use_bitwarden_agent"] == 1,
                     identityFile: row["identity_file"], identitiesOnly: row["identities_only"] == 1,
-                    passwordAuth: row["password_auth"] == 1)
+                    passwordAuth: row["password_auth"] == 1, useTermHubAgent: row["use_termhub_agent"] == 1)
             }
             return (Library(groups: groups, hosts: metadata), hosts)
         }
@@ -183,19 +190,22 @@ public final class TermHubDatabase: Sendable {
         let stamp = timestamp(now)
         let values: StatementArguments = [host.alias, host.hostName, host.user, host.port,
                                           host.useBitwardenAgent ? 1 : 0, host.identityFile,
-                                          host.identitiesOnly ? 1 : 0, host.passwordAuth ? 1 : 0, stamp]
+                                          host.identitiesOnly ? 1 : 0, host.passwordAuth ? 1 : 0,
+                                          host.useTermHubAgent ? 1 : 0, stamp]
         if let originalAlias {
             try db.execute(sql: """
                 UPDATE host SET alias = ?, host_name = ?, user = ?, port = ?, use_bitwarden_agent = ?,
-                                identity_file = ?, identities_only = ?, password_auth = ?, updated_at = ?
+                                identity_file = ?, identities_only = ?, password_auth = ?, use_termhub_agent = ?,
+                                updated_at = ?
                 WHERE alias = ? AND deleted_at IS NULL
                 """, arguments: values + [originalAlias])
         }
         if originalAlias == nil || db.changesCount == 0 {
             try db.execute(sql: """
                 INSERT INTO host (alias, host_name, user, port, use_bitwarden_agent,
-                                  identity_file, identities_only, password_auth, updated_at, id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  identity_file, identities_only, password_auth, use_termhub_agent,
+                                  updated_at, id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: values + [newID(), stamp])
         }
         if let originalAlias, originalAlias != host.alias {
