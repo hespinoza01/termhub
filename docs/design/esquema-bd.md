@@ -40,6 +40,10 @@ CREATE TABLE host (
     user                TEXT,
     port                INTEGER CHECK (port BETWEEN 1 AND 65535),
     use_bitwarden_agent INTEGER NOT NULL CHECK (use_bitwarden_agent IN (0, 1)),
+    -- v2: identidad por host.
+    identity_file       TEXT,            -- IdentityFile: ruta absoluta o ~/..., sin espacios
+    identities_only     INTEGER NOT NULL DEFAULT 0 CHECK (identities_only IN (0, 1)),
+    password_auth       INTEGER NOT NULL DEFAULT 0 CHECK (password_auth IN (0, 1)),
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL,
     deleted_at          TEXT
@@ -65,8 +69,21 @@ CREATE TABLE app_meta (
 ## Versionado
 
 Las migraciones las aplica GRDB y quedan registradas en su tabla `grdb_migrations`
-(`identifier` = `v1`, …). Otro cliente puede leer esa tabla para saber la versión del
-esquema; no debe modificarla.
+(`identifier` = `v1`, …).
+
+| Versión | Cambio |
+|---|---|
+| `v1` | Tablas iniciales. |
+| `v2` | `host.identity_file`, `host.identities_only` y `host.password_auth` (solo `ADD COLUMN` con default). |
+
+Otro cliente puede leer esa tabla para saber la versión del esquema; no debe modificarla.
+
+Antes de aplicar migraciones pendientes sobre una BD existente, la app guarda una copia
+`termhub.sqlite.<última versión aplicada>-<fecha>.bak` (p. ej. `termhub.sqlite.v1-20261104T193000.bak`, 0600).
+GRDB no tiene `down()`: revertir es cerrar la app y reemplazar `termhub.sqlite` (borrando
+`-wal`/`-shm`) por esa copia. Un build anterior sigue abriendo una BD nueva porque las
+columnas agregadas tienen default, pero al exportar `termhub.conf` omite lo que no conoce
+(p. ej. `IdentityFile` de v2).
 
 ## Reglas que el cliente debe respetar
 
@@ -75,4 +92,8 @@ esquema; no debe modificarla.
   dentro de un archivo `ssh_config` y de un comando de shell.
 - Un `alias` no puede repetir el de otro host vivo ni el de un host de `~/.ssh/config`.
 - Al cambiar el alias de un host, mover su fila de `host_metadata` en la misma transacción.
-- Nunca guardar secretos (llaves, contraseñas) en esta BD.
+- Nunca guardar secretos (llaves, contraseñas) en esta BD. Con `password_auth = 1`
+  la contraseña vive en el Keychain de macOS (servicio `TermHub SSH`, cuenta = alias);
+  la fila solo dice que existe.
+- `identity_file` termina sin comillas en `ssh_config`: validar igual que
+  `ManagedHost.isSafeIdentityFile` (ASCII, letras, números y `/._-~@+`, sin `%`).
