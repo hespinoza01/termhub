@@ -218,7 +218,7 @@ private struct PasswordsPane: View {
             if hosts.isEmpty {
                 ContentUnavailableView("Sin contraseñas", systemImage: "key",
                                        description: Text("Elige «Contraseña» como autenticación en el editor de un host."))
-                    .frame(maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
