@@ -31,12 +31,19 @@ public struct KnownHostEntry: Identifiable, Hashable, Sendable {
         var matched = false
         for pattern in hosts.map({ $0.lowercased() }) {
             if pattern.hasPrefix("!") {
-                if fnmatch(String(pattern.dropFirst()), target, 0) == 0 { return false }
-            } else if fnmatch(pattern, target, 0) == 0 {
+                if Self.glob(String(pattern.dropFirst()), target) { return false }
+            } else if Self.glob(pattern, target) {
                 matched = true
             }
         }
         return matched
+    }
+
+    /// OpenSSH solo tiene `*` y `?`: los corchetes de `[host]:port` son literales.
+    static func glob(_ pattern: String, _ text: String) -> Bool {
+        let escaped = pattern.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
+        return fnmatch(escaped, text, 0) == 0
     }
 
     static func target(_ host: String, port: Int?) -> String {
