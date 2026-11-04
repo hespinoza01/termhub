@@ -14,7 +14,8 @@ final class TerminalSession: Identifiable {
     private let clipboardGuard: ClipboardGuard
 
     /// `fileSystem`: el del explorador; local si `command` es nil.
-    init(title: String, command: String?, fileSystem: (any FileSystem)?, controller: TerminalController) {
+    init(title: String, command: String?, fileSystem: (any FileSystem)?, envVars: [String: String] = [:],
+         controller: TerminalController) {
         self.title = title
         isLocal = command == nil
         terminal = TerminalViewState(controller: controller)
@@ -25,6 +26,7 @@ final class TerminalSession: Identifiable {
             backend: .exec,
             // Sin comando, Ghostty lanza el shell por defecto del usuario.
             workingDirectory: command == nil ? FileManager.default.homeDirectoryForCurrentUser.path : nil,
+            envVars: envVars,
             command: command,
             // Si ssh falla, la pestaña queda abierta mostrando el error.
             waitAfterCommand: true
@@ -240,9 +242,23 @@ final class SessionStore: ObservableObject {
             let fileSystem = controlPath.map {
                 RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache)
             }
-            start(title: host.alias, command: command, fileSystem: fileSystem)
+            start(title: host.alias, command: command, fileSystem: fileSystem, envVars: askpassEnvironment(for: host))
             if needsOS, let controlPath { detectOS(of: host.alias, through: controlPath) }
         }
+    }
+
+    /// Hosts con contraseña guardada: ssh le pregunta a este mismo binario en modo
+    /// askpass (`AskpassMode`), que la lee del Keychain. Solo la pestaña de ssh recibe
+    /// estas variables; las pestañas locales no.
+    private func askpassEnvironment(for host: SSHHost) -> [String: String] {
+        guard let managed = managedHosts.first(where: { $0.alias == host.alias }), managed.passwordAuth,
+              let executable = Bundle.main.executableURL?.path else { return [:] }
+        return [
+            "SSH_ASKPASS": executable,
+            "SSH_ASKPASS_REQUIRE": "force",
+            Askpass.hostVariable: managed.alias,
+            Askpass.hostNameVariable: managed.hostName,
+        ].merging(managed.user.map { [Askpass.userVariable: $0] } ?? [:]) { $1 }
     }
 
     /// Copias de archivos remotos para abrir con otras apps, y temporales de sftp.
@@ -288,8 +304,10 @@ final class SessionStore: ObservableObject {
         search = ""
     }
 
-    private func start(title: String, command: String?, fileSystem: (any FileSystem)? = nil) {
-        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem, controller: controller)
+    private func start(title: String, command: String?, fileSystem: (any FileSystem)? = nil,
+                       envVars: [String: String] = [:]) {
+        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem, envVars: envVars,
+                                      controller: controller)
         // Ghostty pide cerrar la superficie (tecla tras "Process exited"): quitar la pestaña.
         let id = session.id
         session.terminal.onClose = { [weak self] _ in

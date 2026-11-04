@@ -131,6 +131,38 @@ import Testing
         #expect(Askpass.classify(prompt) == expected)
     }
 
+    @Test func storedPasswordOnlyForExactPromptOfTargetHost() {
+        #expect(Askpass.isStoredPasswordPrompt("root@10.0.0.5's password: ", user: "root", hostName: "10.0.0.5"))
+        #expect(Askpass.isStoredPasswordPrompt("root@10.0.0.5's password: ", user: nil, hostName: "10.0.0.5"))
+        #expect(Askpass.isStoredPasswordPrompt("(admin@NAS.lan) Password: ", user: "admin", hostName: "nas.lan"))
+        // Otro usuario, un salto de ProxyJump u otro host.
+        #expect(!Askpass.isStoredPasswordPrompt("deploy@10.0.0.5's password: ", user: "root", hostName: "10.0.0.5"))
+        #expect(!Askpass.isStoredPasswordPrompt("Root@10.0.0.5's password: ", user: "root", hostName: "10.0.0.5"))
+        #expect(Askpass.isStoredPasswordPrompt("root@10.0.0.5's password: ", user: "root", hostName: "10.0.0.5"))
+        #expect(!Askpass.isStoredPasswordPrompt("root@bastion's password: ", user: "root", hostName: "10.0.0.5"))
+        #expect(!Askpass.isStoredPasswordPrompt("root@10.0.0.55's password: ", user: "root", hostName: "10.0.0.5"))
+        // Texto de keyboard-interactive que pone el servidor: solo "Password:" pelado.
+        #expect(!Askpass.isStoredPasswordPrompt("(admin@nas.lan) Enter PIN (not your password): ",
+                                                user: "admin", hostName: "nas.lan"))
+        #expect(!Askpass.isStoredPasswordPrompt("(admin@nas.lan) Password for root@otro: ",
+                                                user: "admin", hostName: "nas.lan"))
+        #expect(!Askpass.isStoredPasswordPrompt("Password for root@10.0.0.5's password: ",
+                                                user: nil, hostName: "10.0.0.5"))
+        #expect(!Askpass.isStoredPasswordPrompt("Enter passphrase for key: ", user: nil, hostName: "10.0.0.5"))
+        #expect(!Askpass.isStoredPasswordPrompt("root@10.0.0.5's password: ", user: nil, hostName: ""))
+    }
+
+    @Test func markerRefusesSymlinkAndForeignFiles() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let target = dir.appendingPathComponent("destino")
+        try FileManager.default.createSymbolicLink(atPath: dir.appendingPathComponent("termhub-askpass-77").path,
+                                                   withDestinationPath: target.path)
+        #expect(!Askpass.consumeStoredPasswordAttempt(parent: 77, directory: dir, now: Date().addingTimeInterval(3600)))
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
     @Test func storedPasswordIsOfferedOncePerParent() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -185,6 +217,18 @@ import Testing
     @Test(arguments: ["", ".oculta", "-x", "a/b", "con espacio", "ñ", String(repeating: "a", count: 65)])
     func rejectsBadNames(_ name: String) {
         #expect(!KeyGenerator.isValidName(name))
+    }
+
+    @Test(arguments: ["a\u{9B}b", "a\u{202E}b", "a\u{2028}b", "a\tb"])
+    func rejectsControlAndBidiInComment(_ comment: String) {
+        #expect(!KeyGenerator.isValidComment(comment))
+    }
+
+    @Test func commentStartingWithDashIsAnArgument() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pub = try await KeyGenerator.generate(name: "k", comment: "-f /tmp/otro", directory: dir)
+        #expect(try String(contentsOf: pub, encoding: .utf8).contains("-f /tmp/otro"))
     }
 
     @Test func interactiveCommandQuotesComment() throws {

@@ -3,6 +3,7 @@ import Foundation
 import Security
 #endif
 
+
 /// Contraseñas de hosts en el Keychain de macOS (ítems genéricos). Nunca en la BD ni
 /// en archivos: la BD solo guarda `password_auth = 1`.
 public struct KeychainStore: Sendable {
@@ -23,7 +24,9 @@ public struct KeychainStore: Sendable {
     public func save(_ password: String, for account: String) throws {
         #if canImport(Security)
         let data = Data(password.utf8)
-        let status = SecItemUpdate(query(account) as CFDictionary, [kSecValueData: data] as CFDictionary)
+        let status = SecItemUpdate(query(account) as CFDictionary, [
+            kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ] as CFDictionary)
         if status == errSecItemNotFound {
             var item = query(account)
             item[kSecValueData] = data
@@ -40,6 +43,8 @@ public struct KeychainStore: Sendable {
         #endif
     }
 
+    /// Si el ítem lo guardó otro binario (p. ej. un build anterior sin firma), macOS
+    /// muestra su aviso de permiso y esta llamada espera la respuesta del usuario.
     public func password(for account: String) throws -> String? {
         #if canImport(Security)
         var request = query(account)

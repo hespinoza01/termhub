@@ -22,7 +22,9 @@ public enum KeyGenerator {
 
     /// Comentario de la llave (suele ser `usuario@equipo`): texto imprimible, sin controles.
     public static func isValidComment(_ comment: String) -> Bool {
-        comment.count <= 128 && comment.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
+        comment.count <= 128 && comment.unicodeScalars.allSatisfy {
+            ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
+        }
     }
 
     /// Ruta de la privada; falla si ya existe ella o su `.pub` (nunca se sobrescribe).
@@ -57,6 +59,8 @@ public enum KeyGenerator {
     /// Comando de PTY que pide la passphrase de forma interactiva.
     public static func interactiveCommand(name: String, comment: String, directory: URL = defaultDirectory) throws -> String {
         let key = try target(name: name, comment: comment, directory: directory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
         return ["/usr/bin/ssh-keygen", "-t", "ed25519", "-C", SSHHost.singleQuoted(comment),
                 "-f", SSHHost.singleQuoted(key.path)].joined(separator: " ")
     }
