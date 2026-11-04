@@ -65,7 +65,8 @@ public enum KnownHostsFile {
     public static func parse(_ text: String) -> [KnownHostEntry] {
         var entries: [KnownHostEntry] = []
         for (index, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            var fields = raw.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            // CRLF: el `\r` quedaría pegado al blob o al comentario.
+            var fields = raw.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\r" }).map(String.init)
             guard let first = fields.first, !first.hasPrefix("#") else { continue }
             var marker: KnownHostEntry.Marker?
             if first.hasPrefix("@") {
