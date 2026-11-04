@@ -111,7 +111,8 @@ final class AgentService: ObservableObject {
     /// El nombre da `~/.ssh/termhub-<nombre>.pub`: dos llaves con el mismo pisarían su `.pub`.
     func add(_ key: SSHKey, name: String) throws {
         guard Self.isValidName(name) else { throw NameError.invalid }
-        guard !keys.contains(where: { $0.name == name }) else { throw NameError.taken }
+        // APFS no distingue mayúsculas: «Prod» y «prod» serían el mismo `.pub`.
+        guard !keys.contains(where: { $0.name.lowercased() == name.lowercased() }) else { throw NameError.taken }
         try store.add(key, name: name)
         reload()
         scheduleBackup()
@@ -166,7 +167,7 @@ final class AgentService: ObservableObject {
     /// Primer nombre libre a partir de `base` (`base`, `base-2`, …).
     func uniqueName(_ base: String) -> String {
         var name = base, counter = 2
-        while keys.contains(where: { $0.name == name }) {
+        while keys.contains(where: { $0.name.lowercased() == name.lowercased() }) {
             name = "\(base)-\(counter)"
             counter += 1
         }
@@ -219,7 +220,7 @@ final class AgentService: ObservableObject {
             let vault = try KeyVault.read(from: file)
             let entries = try vault.open(key: vault.unlock(passphrase: passphrase))
             let existing = try store.list()
-            var names = Set(existing.map(\.name))
+            var names = Set(existing.map { $0.name.lowercased() })
             for entry in KeyVault.merge(existing: existing, restored: entries) {
                 let key = try SSHKey(privateSection: entry.privateSection)
                 guard key.publicBlob == entry.metadata.publicBlob else { throw KeyVault.Failure.corrupted }
@@ -227,11 +228,11 @@ final class AgentService: ObservableObject {
                 var name = Self.isValidName(entry.metadata.name) ? entry.metadata.name : "restaurada"
                 let base = name
                 var counter = 2
-                while names.contains(name) {
+                while names.contains(name.lowercased()) {
                     name = "\(base)-\(counter)"
                     counter += 1
                 }
-                names.insert(name)
+                names.insert(name.lowercased())
                 try store.add(key, name: name, confirm: entry.metadata.confirm,
                               id: entry.metadata.id, createdAt: entry.metadata.createdAt)
             }

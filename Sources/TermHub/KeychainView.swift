@@ -317,7 +317,7 @@ private struct TermHubKeysPane: View {
                 if let deleting { agent.delete(deleting) }
             }
         } message: {
-            Text("Se borra la privada de este Mac. Solo podrás recuperarla desde un respaldo o un archivo exportado.")
+            Text("Se borra la privada de este Mac. El respaldo cifrado, si lo hay, la conserva: así puedes recuperarla.")
         }
         .sheet(item: $passphrasePrompt) { prompt in
             PassphraseSheet(prompt: prompt) { passphrase in
@@ -652,7 +652,7 @@ private struct PassphraseSheet: View {
                 // Shell de login: `bw` suele vivir en un PATH de nvm/Homebrew que la app no hereda.
                 // El comando es fijo, sin datos del usuario.
                 process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                process.arguments = ["-lc", "bw generate -p --words 6 --separator - -c --includeNumber"]
+                process.arguments = ["-lc", "exec bw generate -p --words 6 --separator - -c --includeNumber"]
                 let output = Pipe()
                 process.standardOutput = output
                 process.standardError = FileHandle.nullDevice
