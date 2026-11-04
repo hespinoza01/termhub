@@ -109,10 +109,11 @@ public struct SSHKey: Sendable, Equatable {
             signature.string(inner.data)
         case .rsa(let parts):
             let algorithm: (name: String, sec: SecKeyAlgorithm)
-            if flags & Self.flagRSASHA512 != 0 {
-                algorithm = ("rsa-sha2-512", .rsaSignatureMessagePKCS1v15SHA512)
-            } else if flags & Self.flagRSASHA256 != 0 {
+            // Mismo orden que ssh-agent de OpenSSH si llegan los dos flags.
+            if flags & Self.flagRSASHA256 != 0 {
                 algorithm = ("rsa-sha2-256", .rsaSignatureMessagePKCS1v15SHA256)
+            } else if flags & Self.flagRSASHA512 != 0 {
+                algorithm = ("rsa-sha2-512", .rsaSignatureMessagePKCS1v15SHA512)
             } else {
                 throw Failure.unsupportedSignature
             }
@@ -193,9 +194,21 @@ public struct SSHKey: Sendable, Equatable {
 /// el DER PKCS#1 completo, que además lleva `d mod (p-1)` y `d mod (q-1)`.
 struct RSAParts: Sendable, Equatable {
     let n, e, d, iqmp, p, q: Data
+    /// DER completo, calculado una vez: firmar no repite los módulos.
+    let pkcs1: Data
 
-    init(n: Data, e: Data, d: Data, iqmp: Data, p: Data, q: Data) {
+    /// Los tamaños se acotan antes de cualquier aritmética: con `d` o `p` enormes en un
+    /// archivo hostil, `BigUInt.mod` (bit a bit) tardaría horas.
+    init(n: Data, e: Data, d: Data, iqmp: Data, p: Data, q: Data) throws {
+        let bits = n.first.map { (n.count - 1) * 8 + (8 - $0.leadingZeroBitCount) } ?? 0
+        guard bits <= 16384, (1...16).contains(e.count), e.last.map({ $0 & 1 == 1 }) == true, e != Data([1]),
+              [d, iqmp, p, q].allSatisfy({ !$0.isEmpty && $0.count <= n.count })
+        else { throw SSHKey.Failure.invalidKey }
+        guard bits >= 2048 else { throw SSHKey.Failure.weakKey }
         (self.n, self.e, self.d, self.iqmp, self.p, self.q) = (n, e, d, iqmp, p, q)
+        let dp = BigUInt.mod(d, BigUInt.minusOne(p))
+        let dq = BigUInt.mod(d, BigUInt.minusOne(q))
+        pkcs1 = DERWriter.sequence([Data(), n, e, d, p, q, dp, dq, iqmp].map(DERWriter.integer))
     }
 
     /// `RSAPrivateKey` de PKCS#1, como lo exporta `SecKeyCopyExternalRepresentation`.
@@ -207,26 +220,13 @@ struct RSAParts: Sendable, Equatable {
         let p = try sequence.integer(), q = try sequence.integer()
         _ = try sequence.integer(); _ = try sequence.integer()
         let qinv = try sequence.integer()
-        self.init(n: n, e: e, d: d, iqmp: qinv, p: p, q: q)
-    }
-
-    var bits: Int {
-        guard let first = n.first else { return 0 }
-        return (n.count - 1) * 8 + (8 - first.leadingZeroBitCount)
-    }
-
-    var pkcs1: Data {
-        let dp = BigUInt.mod(d, BigUInt.minusOne(p))
-        let dq = BigUInt.mod(d, BigUInt.minusOne(q))
-        return DERWriter.sequence([Data(), n, e, d, p, q, dp, dq, iqmp].map(DERWriter.integer))
+        try self.init(n: n, e: e, d: d, iqmp: qinv, p: p, q: q)
     }
 
     private var publicPKCS1: Data { DERWriter.sequence([n, e].map(DERWriter.integer)) }
 
-    /// Tamaño razonable y que la privada firme algo que la pública (n, e) verifique.
+    /// Que la privada firme algo que la pública (n, e) verifique (los tamaños ya los acota `init`).
     func validate() throws {
-        guard bits <= 16384, !e.isEmpty, !p.isEmpty, !q.isEmpty else { throw SSHKey.Failure.invalidKey }
-        guard bits >= 2048 else { throw SSHKey.Failure.weakKey }
         let probe = Data("termhub-rsa-check".utf8)
         guard let signature = try? sign(probe, algorithm: .rsaSignatureMessagePKCS1v15SHA256),
               let key = SecKeyCreateWithData(publicPKCS1 as CFData, [

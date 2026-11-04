@@ -29,6 +29,8 @@ public enum OpenSSHKeyFile {
         try envelope(text).cipher != "none"
     }
 
+    /// Con passphrase deriva la llave con `bcrypt_pbkdf` (cientos de ms o más):
+    /// llamarlo fuera del hilo principal.
     public static func parse(_ text: String, passphrase: String? = nil) throws -> SSHKey {
         let envelope = try envelope(text)
         let encrypted = envelope.cipher != "none"
@@ -120,11 +122,16 @@ public enum OpenSSHKeyFile {
         guard envelope.cipher == "aes256-ctr" else { throw Failure.unsupportedCipher(envelope.cipher) }
         guard envelope.kdf == "bcrypt" else { throw Failure.unsupportedCipher(envelope.kdf) }
         var options = SSHWireReader(envelope.kdfOptions)
-        guard let salt = try? options.string(), let rounds = try? options.uint32(), options.isAtEnd,
-              (1...100_000).contains(rounds), envelope.section.count % 16 == 0
+        // `ssh-keygen` usa 16 rondas; un archivo con muchas más solo serviría para colgar la app.
+        guard let salt = try? options.string(), !salt.isEmpty, let rounds = try? options.uint32(), options.isAtEnd,
+              (1...1024).contains(rounds), envelope.section.count % 16 == 0
         else { throw Failure.malformed }
-        let (key, iv) = try keyAndIV(passphrase, salt: salt, rounds: Int(rounds))
-        return try AESCTR.apply(key: key, iv: iv, to: envelope.section)
+        do {
+            let (key, iv) = try keyAndIV(passphrase, salt: salt, rounds: Int(rounds))
+            return try AESCTR.apply(key: key, iv: iv, to: envelope.section)
+        } catch {
+            throw Failure.malformed
+        }
     }
 
     static func encrypt(_ envelope: Envelope, passphrase: String, rounds: Int = defaultRounds) throws -> Envelope {
