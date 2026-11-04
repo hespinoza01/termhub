@@ -19,7 +19,7 @@ public enum Askpass {
 
     public static func classify(_ prompt: String) -> Prompt {
         let text = prompt.lowercased()
-        if text.contains("(yes/no") || text.contains("yes/no") { return .confirmation }
+        if text.contains("yes/no") || text.hasPrefix("allow use of key") { return .confirmation }
         if text.contains("passphrase") || text.contains("new password") || text.contains("verification code") {
             return .other
         }
