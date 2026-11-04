@@ -398,6 +398,8 @@ private struct TermHubKeysPane: View {
                 let key = try await Task.detached { try SSHKey.generate(kind, comment: comment) }.value
                 try agent.add(key, name: name)
                 message = "Llave «\(name)» creada. Cópiala al servidor desde su menú."
+            } catch AgentService.NameError.taken {
+                message = "Ya hay una llave llamada «\(name)»: elige otro nombre."
             } catch {
                 message = "No se pudo crear la llave: \(error)"
             }
@@ -442,6 +444,7 @@ private struct TermHubKeysPane: View {
                     message = "Esa llave ya está en TermHub."
                     return
                 }
+                let name = agent.uniqueName(name)
                 try agent.add(key, name: name)
                 message = "Llave «\(name)» importada. Si el original no te hace falta, puedes borrar el archivo."
             } catch {
@@ -464,8 +467,7 @@ private struct TermHubKeysPane: View {
                     let text = try await Task.detached {
                         try OpenSSHKeyFile.serialize(store.privateKey(stored.id), passphrase: passphrase)
                     }.value
-                    try Data(text.utf8).write(to: url, options: .atomic)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                    try writePrivateFile(Data(text.utf8), to: url)
                     message = "Exportada a \((url.path as NSString).abbreviatingWithTildeInPath)."
                 } catch {
                     message = "No se pudo exportar: \(error)"
@@ -573,6 +575,20 @@ private struct TermHubKeysPane: View {
     }
 }
 
+/// Archivo de llave: nace 0600 (temporal con `O_EXCL` en la misma carpeta y `rename`),
+/// sin un momento en que otro usuario pueda leerlo.
+private func writePrivateFile(_ data: Data, to url: URL) throws {
+    let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+    let fd = Darwin.open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+    let written = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) }
+    close(fd)
+    guard written == data.count, rename(temporary.path, url.path) == 0 else {
+        unlink(temporary.path)
+        throw CocoaError(.fileWriteUnknown)
+    }
+}
+
 // MARK: - Passphrase
 
 struct PassphrasePrompt: Identifiable {
@@ -641,12 +657,17 @@ private struct PassphraseSheet: View {
                 process.standardOutput = output
                 process.standardError = FileHandle.nullDevice
                 guard (try? process.run()) != nil else { return nil }
+                // Un `bw` colgado no deja la hoja esperando para siempre.
+                DispatchQueue.global().asyncAfter(deadline: .now() + 15) { if process.isRunning { process.terminate() } }
                 let data = output.fileHandleForReading.readDataToEndOfFile()
                 process.waitUntilExit()
                 guard process.terminationStatus == 0 else { return nil }
-                return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                // La shell de login puede imprimir avisos antes: solo cuenta la última línea.
+                return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).last
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
             }.value
-            guard let text, text.count >= 12 else {
+            guard let text, text.count >= 12,
+                  text.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else {
                 error = "No se pudo usar bw generate (¿está instalado el CLI de Bitwarden?)."
                 return
             }

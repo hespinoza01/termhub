@@ -25,7 +25,10 @@ final class AgentService: ObservableObject {
     nonisolated private static let vaultAccount = "backup"
     private static let folderDefaultsKey = "agentBackupFolder"
     private var server: SSHAgentServer?
-    private var backupTask: Task<Void, Never>?
+    /// Un solo respaldo a la vez: si llega otro cambio mientras corre, se repite al
+    /// terminar. Dos en paralelo podrían dejar en disco el que leyó el Keychain antes.
+    private var backupRunning = false
+    private var backupDirty = false
 
     init() {
         backupFolder = UserDefaults.standard.string(forKey: Self.folderDefaultsKey).map { URL(fileURLWithPath: $0) }
@@ -91,20 +94,24 @@ final class AgentService: ObservableObject {
     // MARK: Llaves
 
     /// Nombre de archivo simple para `~/.ssh/termhub-<nombre>.pub`.
-    static func isValidName(_ name: String) -> Bool {
+    nonisolated static func isValidName(_ name: String) -> Bool {
         !name.isEmpty && name.count <= 64 && !name.hasPrefix(".") && !name.hasPrefix("-")
             && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
     }
 
     /// Comentario de la llave: texto imprimible, sin controles ni saltos de línea.
-    static func isValidComment(_ comment: String) -> Bool {
+    nonisolated static func isValidComment(_ comment: String) -> Bool {
         comment.count <= 128 && comment.unicodeScalars.allSatisfy {
             ![.control, .format, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory)
         }
     }
 
+    enum NameError: Error { case invalid, taken }
+
+    /// El nombre da `~/.ssh/termhub-<nombre>.pub`: dos llaves con el mismo pisarían su `.pub`.
     func add(_ key: SSHKey, name: String) throws {
-        guard Self.isValidName(name) else { throw AgentKeyStore.Failure.corrupted }
+        guard Self.isValidName(name) else { throw NameError.invalid }
+        guard !keys.contains(where: { $0.name == name }) else { throw NameError.taken }
         try store.add(key, name: name)
         reload()
         scheduleBackup()
@@ -132,6 +139,7 @@ final class AgentService: ObservableObject {
 
     /// La pública en `~/.ssh/termhub-<nombre>.pub` (para fijarla a un host o `ssh-copy-id`).
     func writePublicKey(_ stored: StoredKey) throws -> URL {
+        guard Self.isValidName(stored.name) else { throw NameError.invalid }
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ssh/termhub-\(stored.name).pub")
         try Data((stored.publicKeyLine + "\n").utf8).write(to: url, options: .atomic)
@@ -151,36 +159,55 @@ final class AgentService: ObservableObject {
 
     func disableBackup() {
         backupFolder = nil
+        backupDirty = false
         UserDefaults.standard.removeObject(forKey: Self.folderDefaultsKey)
     }
 
-    /// Reescribe la bóveda completa fuera del hilo principal (derivar tarda ~1 s).
+    /// Primer nombre libre a partir de `base` (`base`, `base-2`, …).
+    func uniqueName(_ base: String) -> String {
+        var name = base, counter = 2
+        while keys.contains(where: { $0.name == name }) {
+            name = "\(base)-\(counter)"
+            counter += 1
+        }
+        return name
+    }
+
+    /// Reescribe la bóveda fuera del hilo principal (derivar tarda ~1 s), conservando
+    /// las llaves que ya tenía (`KeyVault.backup`).
     func scheduleBackup() {
-        guard let folder = backupFolder else { return }
+        guard backupFolder != nil else { return }
+        backupDirty = true
+        guard !backupRunning else { return }
+        backupRunning = true
         let store = store, keychain = vaultPassphrase
-        backupTask?.cancel()
-        backupTask = Task {
-            let result = await Task.detached(priority: .utility) { () -> Result<Void, Error> in
-                Result {
-                    guard let passphrase = try keychain.password(for: Self.vaultAccount) else {
-                        throw KeyVault.Failure.wrongPassphrase
+        Task {
+            defer { backupRunning = false }
+            while backupDirty, let folder = backupFolder {
+                backupDirty = false
+                let result = await Task.detached(priority: .utility) { () -> Result<Int, Error> in
+                    Result {
+                        guard let passphrase = try keychain.password(for: Self.vaultAccount) else {
+                            throw KeyVault.Failure.wrongPassphrase
+                        }
+                        let entries = try store.list().map {
+                            KeyVault.Entry(metadata: $0, privateSection: try store.privateKey($0.id).privateSection)
+                        }
+                        return try KeyVault.backup(entries, to: folder.appendingPathComponent(KeyVault.fileName),
+                                                   passphrase: passphrase, rounds: KeyVault.calibratedRounds())
                     }
-                    let entries = try store.list().map {
-                        KeyVault.Entry(metadata: $0, privateSection: try store.privateKey($0.id).privateSection)
-                    }
-                    var (vault, key) = try KeyVault.create(passphrase: passphrase, rounds: KeyVault.calibratedRounds())
-                    try vault.seal(entries, key: key)
-                    try vault.write(to: folder.appendingPathComponent(KeyVault.fileName))
+                }.value
+                switch result {
+                case .success(let count):
+                    lastBackup = Date().formatted(date: .abbreviated, time: .shortened) + " (\(count) llave(s))"
+                case .failure(KeyVault.Failure.wrongPassphrase):
+                    lastError = "Falta la passphrase del respaldo: configúrala de nuevo."
+                case .failure(KeyVault.Failure.foreignVault):
+                    lastError = "En esa carpeta ya hay un respaldo con otra passphrase: restáuralo con su passphrase "
+                        + "o elige otra carpeta. No se sobrescribió."
+                case .failure(let error):
+                    lastError = "No se pudo respaldar: \(error)"
                 }
-            }.value
-            guard !Task.isCancelled else { return }
-            switch result {
-            case .success:
-                lastBackup = Date().formatted(date: .abbreviated, time: .shortened)
-            case .failure(KeyVault.Failure.wrongPassphrase):
-                lastError = "Falta la passphrase del respaldo: configúrala de nuevo."
-            case .failure(let error):
-                lastError = "No se pudo respaldar: \(error)"
             }
         }
     }
@@ -191,17 +218,29 @@ final class AgentService: ObservableObject {
         let added = try await Task.detached(priority: .userInitiated) { () -> Int in
             let vault = try KeyVault.read(from: file)
             let entries = try vault.open(key: vault.unlock(passphrase: passphrase))
-            let missing = KeyVault.merge(existing: try store.list(), restored: entries)
-            for entry in missing {
+            let existing = try store.list()
+            var names = Set(existing.map(\.name))
+            for entry in KeyVault.merge(existing: existing, restored: entries) {
                 let key = try SSHKey(privateSection: entry.privateSection)
                 guard key.publicBlob == entry.metadata.publicBlob else { throw KeyVault.Failure.corrupted }
-                try store.add(key, name: entry.metadata.name, confirm: entry.metadata.confirm,
+                // El nombre del respaldo va a una ruta en ~/.ssh: se valida igual que uno nuevo.
+                var name = Self.isValidName(entry.metadata.name) ? entry.metadata.name : "restaurada"
+                let base = name
+                var counter = 2
+                while names.contains(name) {
+                    name = "\(base)-\(counter)"
+                    counter += 1
+                }
+                names.insert(name)
+                try store.add(key, name: name, confirm: entry.metadata.confirm,
                               id: entry.metadata.id, createdAt: entry.metadata.createdAt)
             }
-            return missing.count
-        }.value
+            return names.count - existing.count
+        }.result
+        // Aunque falle a la mitad, lo ya agregado se muestra y se respalda.
+        let before = keys.count
         reload()
-        if added > 0 { scheduleBackup() }
-        return added
+        if keys.count > before { scheduleBackup() }
+        return try added.get()
     }
 }

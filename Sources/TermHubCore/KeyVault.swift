@@ -23,6 +23,8 @@ public struct KeyVault: Codable, Equatable, Sendable {
         case corrupted
         case unsupported
         case tooLarge
+        /// En la carpeta ya hay una bóveda que no abre con esta passphrase: no se pisa.
+        case foreignVault
     }
 
     public struct KDF: Codable, Equatable, Sendable {
@@ -114,6 +116,31 @@ public struct KeyVault: Codable, Equatable, Sendable {
             blobs.insert(entry.metadata.publicBlob)
             return true
         }
+    }
+
+    // MARK: Respaldar
+
+    /// Escribe el respaldo en `url` sin perder lo que ya había: si existe una bóveda,
+    /// debe abrir con la misma passphrase y sus llaves se conservan (unión por id y por
+    /// llave pública). Así, configurar la carpeta en un Mac nuevo o borrar una llave
+    /// nunca deja el respaldo vacío. Devuelve cuántas llaves quedaron.
+    @discardableResult
+    public static func backup(_ entries: [Entry], to url: URL, passphrase: String, rounds: UInt32) throws -> Int {
+        var all = entries
+        if FileManager.default.fileExists(atPath: url.path) {
+            let existing = try read(from: url)
+            let key: SymmetricKey
+            do {
+                key = try existing.unlock(passphrase: passphrase)
+            } catch Failure.wrongPassphrase {
+                throw Failure.foreignVault
+            }
+            all += merge(existing: entries.map(\.metadata), restored: try existing.open(key: key))
+        }
+        var (vault, key) = try create(passphrase: passphrase, rounds: rounds)
+        try vault.seal(all, key: key)
+        try vault.write(to: url)
+        return all.count
     }
 
     // MARK: Archivo

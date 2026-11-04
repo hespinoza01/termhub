@@ -46,6 +46,9 @@ struct HostEditorView: View {
     @State private var publicKeys: [PublicKeyFile] = []
     /// Llave del agente de TermHub fijada al host; `nil` = ssh prueba todas las del agente.
     @State private var termHubKey: UUID?
+    /// `.pub` fijada que ya no corresponde a ninguna llave del agente: se conserva salvo
+    /// que el usuario elija otra, para no pasar en silencio a ofrecer todas.
+    @State private var unresolvedPin: String?
     @State private var hasStoredPassword = false
     @State private var error: String?
 
@@ -91,7 +94,7 @@ struct HostEditorView: View {
             Text("ssh ofrece las llaves del agente de Bitwarden.").font(.caption).foregroundStyle(Theme.secondaryText)
         case .termhub:
             Picker("Llave", selection: $termHubKey) {
-                Text("Cualquiera del agente").tag(UUID?.none)
+                Text(unresolvedPin.map { "Mantener \($0)" } ?? "Cualquiera del agente").tag(UUID?.none)
                 ForEach(store.agent.keys) { key in
                     Text("\(key.name)  \(key.type)").tag(UUID?.some(key.id))
                 }
@@ -163,6 +166,7 @@ struct HostEditorView: View {
                let pub = PublicKeyFile.load(URL(fileURLWithPath: (path as NSString).expandingTildeInPath)) {
                 termHubKey = store.agent.keys.first { $0.publicBlob.base64EncodedString() == pub.blob }?.id
             }
+            if original.useTermHubAgent, termHubKey == nil { unresolvedPin = original.identityFile }
             authentication = if original.passwordAuth { .password }
                 else if original.useTermHubAgent { .termhub }
                 else if original.identityFile != nil { .keyFile }
@@ -189,7 +193,7 @@ struct HostEditorView: View {
             return
         }
         // La `.pub` en ~/.ssh hace que ssh pida al agente exactamente esa llave.
-        var pinnedKey: String?
+        var pinnedKey = authentication == .termhub && termHubKey == nil ? unresolvedPin : nil
         if authentication == .termhub, let id = termHubKey, let key = store.agent.keys.first(where: { $0.id == id }) {
             do {
                 pinnedKey = (try store.agent.writePublicKey(key).path as NSString).abbreviatingWithTildeInPath

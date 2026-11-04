@@ -75,6 +75,29 @@ import Testing
         #expect(try vault.open(key: vault.unlock(passphrase: Self.otherPassphrase)) == entries)
     }
 
+    /// Configurar la carpeta en un Mac vacío o borrar una llave no vacía el respaldo, y una
+    /// bóveda con otra passphrase no se sobrescribe.
+    @Test func backupKeepsExistingKeysAndRefusesForeignVault() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent(KeyVault.fileName)
+        let first = try entry(.ed25519, name: "a"), second = try entry(.ecdsaP256, name: "b")
+
+        #expect(try KeyVault.backup([first, second], to: file, passphrase: Self.passphrase, rounds: 1) == 2)
+        // Keychain vacío (Mac nuevo): el respaldo conserva las dos.
+        #expect(try KeyVault.backup([], to: file, passphrase: Self.passphrase, rounds: 1) == 2)
+        let third = try entry(.ed25519, name: "c")
+        #expect(try KeyVault.backup([third], to: file, passphrase: Self.passphrase, rounds: 1) == 3)
+        let vault = try KeyVault.read(from: file)
+        #expect(Set(try vault.open(key: vault.unlock(passphrase: Self.passphrase)).map(\.metadata.name)) == ["a", "b", "c"])
+
+        let before = try Data(contentsOf: file)
+        #expect(throws: KeyVault.Failure.foreignVault) {
+            try KeyVault.backup([third], to: file, passphrase: Self.otherPassphrase, rounds: 1)
+        }
+        #expect(try Data(contentsOf: file) == before)
+    }
+
     @Test func mergeSkipsKnownIdsAndKeysAndAddsNew() throws {
         let known = try entry(.ed25519, name: "conocida")
         var sameKeyOtherId = known
