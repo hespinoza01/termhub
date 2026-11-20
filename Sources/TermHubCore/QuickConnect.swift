@@ -47,7 +47,8 @@ public struct QuickConnectTarget: Equatable, Sendable {
 
     public var sshCommand: String {
         let portFlag = port.map { "-p \($0) " } ?? ""
-        return "/usr/bin/ssh \(portFlag)-- \(destination)"
+        // El token de cierre de la pestaña nunca viaja al servidor, aunque el config tenga `SendEnv *`.
+        return "/usr/bin/ssh -o SendEnv=-\(SSHHost.closeTokenVariable) \(portFlag)-- \(destination)"
     }
 }
 

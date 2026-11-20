@@ -4,9 +4,9 @@ import Testing
 
 @Suite struct QuickConnectTests {
     @Test func parsesValidForms() {
-        #expect(QuickConnectTarget("10.0.0.5")?.sshCommand == "/usr/bin/ssh -- 10.0.0.5")
-        #expect(QuickConnectTarget("root@srv.example.com")?.sshCommand == "/usr/bin/ssh -- root@srv.example.com")
-        #expect(QuickConnectTarget("ssh deploy@1.2.3.4:2222")?.sshCommand == "/usr/bin/ssh -p 2222 -- deploy@1.2.3.4")
+        #expect(QuickConnectTarget("10.0.0.5")?.sshCommand == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -- 10.0.0.5")
+        #expect(QuickConnectTarget("root@srv.example.com")?.sshCommand == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -- root@srv.example.com")
+        #expect(QuickConnectTarget("ssh deploy@1.2.3.4:2222")?.sshCommand == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -p 2222 -- deploy@1.2.3.4")
         #expect(QuickConnectTarget("  host:22  ")?.port == 22)
     }
 
@@ -43,20 +43,22 @@ import Testing
 @Suite struct PausingCommandTests {
     private func run(_ command: String) async throws -> (Int32, String) {
         let wrapped = SSHHost.pausingOnConnectionFailure(command)
-        let result = try await RemoteFileSystem.execute("/bin/sh", arguments: ["-c", wrapped], input: Data("\n".utf8))
+        let result = try await RemoteFileSystem.execute("/usr/bin/env", arguments: ["TERMHUB_TAB_TOKEN=tok", "/bin/sh", "-c", wrapped],
+                                                        input: Data("\n".utf8))
         return (result.status, String(decoding: result.stdout, as: UTF8.self))
     }
 
     /// `exit` normal o con código del shell remoto: sale sin esperar; 255 (fallo de ssh) avisa.
     @Test func pausesOnlyWhenSSHFails() async throws {
-        #expect(try await run("true") == (0, ""))
+        // Salida normal: solo el aviso de cierre con el token de la pestaña.
+        #expect(try await run("true") == (0, "\u{1B}]777;notify;termhub-exit;tok\u{07}"))
         #expect(try await run("(exit 3)").0 == 3)
-        #expect(try await run("(exit 3)").1.isEmpty)
+        #expect(try await run("(exit 3)").1 == "\u{1B}]777;notify;termhub-exit;tok\u{07}")
         let failed = try await run("(exit 255)")
         #expect(failed.0 == 255)
         #expect(failed.1.contains("La conexión falló"))
         // Comillas del comando interno (p. ej. el bootstrap remoto) se conservan.
-        #expect(try await run("echo 'a b' \"c\"").1 == "a b c\n")
+        #expect(try await run("echo 'a b' \"c\"").1.hasPrefix("a b c\n"))
     }
 
     @Test func oneShotCommandsAlwaysPause() async throws {

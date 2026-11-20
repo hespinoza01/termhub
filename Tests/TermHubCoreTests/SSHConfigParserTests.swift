@@ -51,7 +51,7 @@ import Testing
     }
 
     @Test func rejectsUnsafeAliases() {
-        #expect(SSHHost(alias: "pcsnu-core").sshCommand == "/usr/bin/ssh -- pcsnu-core")
+        #expect(SSHHost(alias: "pcsnu-core").sshCommand == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -- pcsnu-core")
         #expect(SSHHost(alias: "x;rm -rf ~").sshCommand == nil)
         #expect(SSHHost(alias: "-oProxyCommand=evil").sshCommand == nil)
         #expect(SSHHost(alias: "$(whoami)").sshCommand == nil)

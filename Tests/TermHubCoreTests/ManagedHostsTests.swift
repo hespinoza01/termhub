@@ -124,8 +124,8 @@ import Testing
     @Test func controlPathCommand() {
         let host = SSHHost(alias: "pcsnu-core")
         #expect(host.sshCommand(controlPath: "/Users/x/Library/Caches/TermHub/s/ab12")
-            == "/usr/bin/ssh -o ControlMaster=auto -o ControlPersist=no -o ControlPath=/Users/x/Library/Caches/TermHub/s/ab12 -- pcsnu-core")
-        #expect(host.sshCommand(controlPath: "/Users/a b/s") == "/usr/bin/ssh -- pcsnu-core")
-        #expect(host.sshCommand(controlPath: nil) == "/usr/bin/ssh -- pcsnu-core")
+            == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -o ControlMaster=auto -o ControlPersist=no -o ControlPath=/Users/x/Library/Caches/TermHub/s/ab12 -- pcsnu-core")
+        #expect(host.sshCommand(controlPath: "/Users/a b/s") == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -- pcsnu-core")
+        #expect(host.sshCommand(controlPath: nil) == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -- pcsnu-core")
     }
 }

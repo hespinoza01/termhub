@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import GhosttyTerminal
 import TermHubCore
@@ -12,11 +13,23 @@ final class TerminalSession: Identifiable {
     let isLocal: Bool
     let explorer: FileExplorerModel
     private let clipboardGuard: ClipboardGuard
+    private var closeRequest: AnyCancellable?
+    /// Token del envoltorio de ssh (`SSHHost.pausingOnConnectionFailure`) para pedir el cierre.
+    let closeToken: String
+
+    /// Llama `action` cuando el envoltorio avisa que ssh terminó bien (`exit`).
+    func onWrappedCommandExit(_ action: @escaping () -> Void) {
+        let token = closeToken
+        closeRequest = terminal.$lastDesktopNotificationBody.combineLatest(terminal.$lastDesktopNotificationTitle)
+            .first { body, title in title == SSHHost.closeNotificationTitle && body == token }
+            .sink { _ in action() }
+    }
 
     /// `fileSystem`: el del explorador; local si `command` es nil.
     init(title: String, command: String?, fileSystem: (any FileSystem)?, envVars: [String: String] = [:],
-         controller: TerminalController) {
+         controller: TerminalController, closeToken: String) {
         self.title = title
+        self.closeToken = closeToken
         isLocal = command == nil
         terminal = TerminalViewState(controller: controller)
         clipboardGuard = ClipboardGuard(tabTitle: title)
@@ -363,12 +376,18 @@ final class SessionStore: ObservableObject {
 
     private func start(title: String, command: String?, fileSystem: (any FileSystem)? = nil,
                        envVars: [String: String] = [:]) {
-        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem, envVars: envVars,
-                                      controller: controller)
+        // El token llega al envoltorio por el entorno: no aparece en la línea de comando.
+        let token = UUID().uuidString
+        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem,
+                                      envVars: command == nil ? envVars : envVars.merging([SSHHost.closeTokenVariable: token]) { $1 },
+                                      controller: controller, closeToken: token)
         // Ghostty pide cerrar la superficie (tecla tras "Process exited"): quitar la pestaña.
         let id = session.id
         session.terminal.onClose = { [weak self] _ in
             // Diferido: `close` puede abrir un alert modal y no debe correr dentro del callback de Ghostty.
+            DispatchQueue.main.async { self?.close(id) }
+        }
+        session.onWrappedCommandExit { [weak self] in
             DispatchQueue.main.async { self?.close(id) }
         }
         sessions.append(session)
