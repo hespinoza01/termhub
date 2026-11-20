@@ -298,6 +298,8 @@ private struct TermHubKeysPane: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.1)))
             }
             if let error = agent.lastError { Text(error).font(.callout).foregroundStyle(.red) }
+            // Arriba de la lista: con muchas llaves, al final quedaba fuera de la vista.
+            backup
             if agent.keys.isEmpty {
                 ContentUnavailableView("Sin llaves", systemImage: "key",
                                        description: Text("Genera una, pega su texto o importa un archivo de llave de OpenSSH."))
@@ -315,7 +317,6 @@ private struct TermHubKeysPane: View {
                     }
                 }
             }
-            backup
         }
         .padding(.horizontal, 20)
         .padding(.bottom, 20)
@@ -541,7 +542,13 @@ private struct TermHubKeysPane: View {
                         .font(.callout).foregroundStyle(Theme.secondaryText)
                 }
                 HStack {
-                    Button(agent.backupFolder == nil ? "Elegir carpeta…" : "Cambiar carpeta…", action: chooseFolder)
+                    if agent.backupFolder == nil {
+                        Button("Activar respaldo…", action: chooseFolder)
+                            .buttonStyle(.borderedProminent).tint(Theme.accent)
+                            .help("Elige una carpeta de OneDrive, Google Drive o iCloud Drive")
+                    } else {
+                        Button("Cambiar carpeta…", action: chooseFolder)
+                    }
                     if agent.backupFolder != nil {
                         Button("Respaldar ahora") { agent.scheduleBackup() }
                         Button("Desactivar") { agent.disableBackup() }
