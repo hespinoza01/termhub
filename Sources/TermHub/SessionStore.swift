@@ -28,8 +28,9 @@ final class TerminalSession: Identifiable {
             workingDirectory: command == nil ? FileManager.default.homeDirectoryForCurrentUser.path : nil,
             envVars: envVars,
             command: command,
-            // Si ssh falla, la pestaña queda abierta mostrando el error.
-            waitAfterCommand: true
+            // `exit` cierra la pestaña; los errores de ssh los deja a la vista
+            // `SSHHost.pausingOnConnectionFailure`.
+            waitAfterCommand: false
         )
     }
 }
@@ -90,10 +91,9 @@ final class SessionStore: ObservableObject {
     /// Se incrementa para pedir foco en la barra de búsqueda (Cmd+T / botón +).
     @Published private(set) var searchFocusRequest = 0
     @Published var lastError: String?
-    /// Panel de archivos a la izquierda de cada terminal (Cmd+B).
-    @Published var isExplorerVisible = UserDefaults.standard.object(forKey: "explorerVisible") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(isExplorerVisible, forKey: "explorerVisible") }
-    }
+    /// Panel de archivos a la izquierda de cada terminal (Cmd+B). Oculto al abrir la app:
+    /// solo aparece cuando se pide.
+    @Published var isExplorerVisible = false
 
     /// Una sola instancia de libghostty para todas las pestañas.
     private let controller = TerminalController(
@@ -237,7 +237,7 @@ final class SessionStore: ObservableObject {
     /// Pestaña que corre un comando local (p. ej. `ssh-copy-id`, `ssh-keygen`), para
     /// que el usuario responda sus prompts en la terminal.
     func runInNewTab(title: String, command: String) {
-        start(title: title, command: command)
+        start(title: title, command: SSHHost.pausingAlways(command))
     }
 
     /// `ssh-copy-id` de una llave pública a un host conocido. `force` (`-f`) omite la
@@ -298,7 +298,8 @@ final class SessionStore: ObservableObject {
             let fileSystem = controlPath.map {
                 RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache)
             }
-            start(title: host.alias, command: command, fileSystem: fileSystem, envVars: askpassEnvironment(for: host))
+            start(title: host.alias, command: SSHHost.pausingOnConnectionFailure(command), fileSystem: fileSystem,
+                  envVars: askpassEnvironment(for: host))
             if needsOS, let controlPath { detectOS(of: host.alias, through: controlPath) }
         }
     }
@@ -352,7 +353,7 @@ final class SessionStore: ObservableObject {
         case let .alias(alias):
             if let host = hosts.first(where: { $0.alias == alias }) { open(host) }
         case let .target(target):
-            start(title: target.destination, command: target.sshCommand)
+            start(title: target.destination, command: SSHHost.pausingOnConnectionFailure(target.sshCommand))
         case nil:
             lastError = "Destino inválido. Usa un alias o usuario@host[:puerto]."
             return

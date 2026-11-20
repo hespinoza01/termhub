@@ -45,6 +45,23 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
         return parts.joined(separator: " ")
     }
 
+    /// Envuelve el comando de una pestaña: al salir con `exit` la pestaña se cierra sola;
+    /// solo si ssh mismo falla (código 255: no conectó, se cortó) espera Enter para que
+    /// el error quede a la vista.
+    public static func pausingOnConnectionFailure(_ command: String) -> String {
+        let script = command + #"; s=$?; if [ "$s" -eq 255 ]; then "#
+            + #"printf '\n\033[2m[La conexión falló o se cortó. Presiona Enter para cerrar.]\033[0m'; read _; fi; exit "$s""#
+        return "/bin/sh -c " + singleQuoted(script)
+    }
+
+    /// Para comandos de un solo uso (`ssh-copy-id`): siempre espera Enter, para que el
+    /// resultado o el error quede a la vista antes de cerrar la pestaña.
+    public static func pausingAlways(_ command: String) -> String {
+        let script = command + #"; s=$?; printf '\n\033[2m[Terminó con código %s. Presiona Enter para cerrar.]\033[0m' "$s"; "#
+            + #"read _; exit "$s""#
+        return "/bin/sh -c " + singleQuoted(script)
+    }
+
     /// Un solo argumento para el shell local, sea cual sea su contenido.
     static func singleQuoted(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import TermHubCore
 
@@ -36,5 +37,32 @@ import Testing
 
     @Test func invalidInput() {
         #expect(QuickConnectResolution.resolve("host;id", aliases: aliases) == nil)
+    }
+}
+
+@Suite struct PausingCommandTests {
+    private func run(_ command: String) async throws -> (Int32, String) {
+        let wrapped = SSHHost.pausingOnConnectionFailure(command)
+        let result = try await RemoteFileSystem.execute("/bin/sh", arguments: ["-c", wrapped], input: Data("\n".utf8))
+        return (result.status, String(decoding: result.stdout, as: UTF8.self))
+    }
+
+    /// `exit` normal o con código del shell remoto: sale sin esperar; 255 (fallo de ssh) avisa.
+    @Test func pausesOnlyWhenSSHFails() async throws {
+        #expect(try await run("true") == (0, ""))
+        #expect(try await run("(exit 3)").0 == 3)
+        #expect(try await run("(exit 3)").1.isEmpty)
+        let failed = try await run("(exit 255)")
+        #expect(failed.0 == 255)
+        #expect(failed.1.contains("La conexión falló"))
+        // Comillas del comando interno (p. ej. el bootstrap remoto) se conservan.
+        #expect(try await run("echo 'a b' \"c\"").1 == "a b c\n")
+    }
+
+    @Test func oneShotCommandsAlwaysPause() async throws {
+        let result = try await RemoteFileSystem.execute("/bin/sh", arguments: ["-c", SSHHost.pausingAlways("(exit 4)")],
+                                                        input: Data("\n".utf8))
+        #expect(result.status == 4)
+        #expect(String(decoding: result.stdout, as: UTF8.self).contains("Terminó con código 4"))
     }
 }
