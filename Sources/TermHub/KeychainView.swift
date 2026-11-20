@@ -275,9 +275,7 @@ private struct PasswordsPane: View {
 private struct TermHubKeysPane: View {
     @EnvironmentObject private var store: SessionStore
     @ObservedObject var agent: AgentService
-    @State private var name = "termhub"
-    @State private var comment = NSUserName() + "@" + (Host.current().localizedName ?? "mac")
-    @State private var kind = SSHKey.Kind.ed25519
+    @State private var generating = false
     @State private var busy = false
     @State private var message: String?
     @State private var deleting: StoredKey?
@@ -287,9 +285,18 @@ private struct TermHubKeysPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            status
-            generator
-            if let message { Text(message).font(.callout).foregroundStyle(Theme.secondaryText) }
+            header
+            if let message {
+                HStack(alignment: .top) {
+                    Image(systemName: "info.circle").foregroundStyle(Theme.accent)
+                    Text(message).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { self.message = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless).help("Cerrar")
+                }
+                .font(.callout)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.1)))
+            }
             if let error = agent.lastError { Text(error).font(.callout).foregroundStyle(.red) }
             if agent.keys.isEmpty {
                 ContentUnavailableView("Sin llaves", systemImage: "key",
@@ -321,6 +328,13 @@ private struct TermHubKeysPane: View {
         } message: {
             Text("Se borra la privada de este Mac. El respaldo cifrado, si lo hay, la conserva: así puedes recuperarla.")
         }
+        .sheet(isPresented: $generating) {
+            GenerateKeySheet(defaultName: agent.uniqueName("termhub"),
+                             takenNames: Set(agent.keys.map { $0.name.lowercased() })) { request in
+                generating = false
+                if let request { generate(request) }
+            }
+        }
         .sheet(isPresented: $pasting, onDismiss: {
             // La hoja de passphrase solo puede abrirse cuando esta ya se cerró.
             guard let pasted = pendingPaste else { return }
@@ -342,40 +356,34 @@ private struct TermHubKeysPane: View {
         }
     }
 
-    private var status: some View {
-        HStack(spacing: 8) {
-            switch agent.status {
-            case .running:
-                Label("Agente activo en \(ManagedHost.termHubAgent)", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-            case .stopped:
-                Label("Agente detenido", systemImage: "pause.circle").foregroundStyle(Theme.secondaryText)
-            case .failed(let reason):
-                Label(reason, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+    /// Estado del agente a la izquierda; las tres formas de agregar una llave a la derecha.
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                switch agent.status {
+                case .running:
+                    Label("Agente activo", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                case .stopped:
+                    Label("Agente detenido", systemImage: "pause.circle").foregroundStyle(Theme.secondaryText)
+                case .failed(let reason):
+                    Label(reason, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                Text("Las privadas viven en el Keychain de este Mac y solo funcionan con TermHub abierto.")
+                    .font(.caption).foregroundStyle(Theme.secondaryText)
             }
+            .font(.callout)
+            .help("Socket: \(ManagedHost.termHubAgent)")
             Spacer()
-            Text("Las privadas viven en el Keychain de este Mac; solo funcionan con TermHub abierto.")
-                .foregroundStyle(Theme.secondaryText)
-        }
-        .font(.callout)
-    }
-
-    private var generator: some View {
-        HStack(spacing: 8) {
-            TextField("Nombre", text: $name).frame(width: 150)
-            TextField("Comentario", text: $comment).frame(width: 200)
-            Picker("", selection: $kind) {
-                Text("ed25519").tag(SSHKey.Kind.ed25519)
-                Text("ECDSA P-256").tag(SSHKey.Kind.ecdsaP256)
-                Text("RSA 3072").tag(SSHKey.Kind.rsa)
-            }
-            .labelsHidden().frame(width: 130)
-            Button("Generar", action: generate).buttonStyle(.borderedProminent).tint(Theme.accent).disabled(busy)
-            Button("Pegar llave…") { pasting = true }.disabled(busy)
-            Button("Importar archivo…", action: importFile).disabled(busy)
             if busy { ProgressView().controlSize(.small) }
+            Button { generating = true } label: { Label("Generar llave…", systemImage: "plus") }
+                .buttonStyle(.borderedProminent).tint(Theme.accent)
+                .help("Crea una llave nueva directamente en el Keychain")
+            Button { pasting = true } label: { Label("Pegar llave…", systemImage: "doc.on.clipboard") }
+                .help("Escribe o pega el texto de una llave privada de OpenSSH")
+            Button(action: importFile) { Label("Importar archivo…", systemImage: "square.and.arrow.down") }
+                .help("Elige un archivo de llave privada, p. ej. ~/.ssh/id_ed25519")
         }
-        .textFieldStyle(.roundedBorder)
+        .disabled(busy)
     }
 
     @ViewBuilder
@@ -397,16 +405,8 @@ private struct TermHubKeysPane: View {
 
     // MARK: Acciones
 
-    private func generate() {
-        let name = name.trimmingCharacters(in: .whitespaces), comment = comment, kind = kind
-        guard AgentService.isValidName(name) else {
-            message = "Nombre inválido: letras, números, punto, guion y guion bajo; sin empezar con punto o guion."
-            return
-        }
-        guard AgentService.isValidComment(comment) else {
-            message = "El comentario no puede tener caracteres de control."
-            return
-        }
+    private func generate(_ request: GenerateKeySheet.Request) {
+        let (name, comment, kind) = (request.name, request.comment, request.kind)
         busy = true
         Task {
             defer { busy = false }
@@ -616,6 +616,93 @@ private func writePrivateFile(_ data: Data, to url: URL) throws {
     guard written == data.count, rename(temporary.path, url.path) == 0 else {
         unlink(temporary.path)
         throw CocoaError(.fileWriteUnknown)
+    }
+}
+
+// MARK: - Generar llave
+
+private struct GenerateKeySheet: View {
+    struct Request {
+        let name: String
+        let comment: String
+        let kind: SSHKey.Kind
+    }
+
+    let takenNames: Set<String>
+    let done: (Request?) -> Void
+    @State private var name: String
+    @State private var comment = NSUserName() + "@" + (Host.current().localizedName ?? "mac")
+    @State private var kind = SSHKey.Kind.ed25519
+    @State private var error: String?
+
+    init(defaultName: String, takenNames: Set<String>, done: @escaping (Request?) -> Void) {
+        self.takenNames = takenNames
+        self.done = done
+        _name = State(initialValue: defaultName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Generar llave").font(.headline).padding([.horizontal, .top], 20)
+            Form {
+                Section {
+                    TextField("Nombre", text: $name, prompt: Text("produccion"))
+                } footer: {
+                    Text("Cómo se llama en TermHub. La pública se guarda como ~/.ssh/termhub-\(name.isEmpty ? "<nombre>" : name).pub.")
+                }
+                Section {
+                    TextField("Comentario", text: $comment, prompt: Text("usuario@equipo"))
+                } footer: {
+                    Text("Va al final de la llave pública y es lo que verás en el authorized_keys del servidor.")
+                }
+                Section {
+                    Picker("Tipo", selection: $kind) {
+                        Text("ed25519").tag(SSHKey.Kind.ed25519)
+                        Text("ECDSA P-256").tag(SSHKey.Kind.ecdsaP256)
+                        Text("RSA 3072").tag(SSHKey.Kind.rsa)
+                    }
+                    .pickerStyle(.segmented)
+                } footer: {
+                    Text(kindHelp)
+                }
+            }
+            .formStyle(.grouped)
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal, 20)
+            }
+            HStack {
+                Spacer()
+                Button("Cancelar") { done(nil) }.keyboardShortcut(.cancelAction)
+                Button("Generar", action: submit).keyboardShortcut(.defaultAction)
+            }
+            .padding(20)
+        }
+        .frame(width: 480)
+    }
+
+    private var kindHelp: String {
+        switch kind {
+        case .ed25519: "Recomendada: corta, rápida y aceptada por cualquier servidor moderno."
+        case .ecdsaP256: "Para servidores o políticas que exigen curvas NIST."
+        case .rsa: "Solo para servidores viejos que no aceptan ed25519."
+        }
+    }
+
+    private func submit() {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        guard AgentService.isValidName(name) else {
+            error = "Nombre inválido: letras, números, punto, guion y guion bajo; sin empezar con punto o guion."
+            return
+        }
+        guard !takenNames.contains(name.lowercased()) else {
+            error = "Ya hay una llave llamada «\(name)»: elige otro nombre."
+            return
+        }
+        guard AgentService.isValidComment(comment) else {
+            error = "El comentario no puede tener caracteres de control."
+            return
+        }
+        done(Request(name: name, comment: comment, kind: kind))
     }
 }
 
