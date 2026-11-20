@@ -25,6 +25,10 @@ public struct KeyVault: Codable, Equatable, Sendable {
         case tooLarge
         /// En la carpeta ya hay una bóveda que no abre con esta passphrase: no se pisa.
         case foreignVault
+        /// No se pudo leer el archivo (p. ej. el proveedor de la nube no lo descargó).
+        case unreadable(String)
+        /// El archivo no es JSON de una bóveda de TermHub.
+        case notAVault
     }
 
     public struct KDF: Codable, Equatable, Sendable {
@@ -145,14 +149,28 @@ public struct KeyVault: Codable, Equatable, Sendable {
 
     // MARK: Archivo
 
+    /// Lectura coordinada: en OneDrive, Drive o iCloud el archivo puede no estar descargado
+    /// todavía, y el coordinador le pide al proveedor que lo baje antes de leer.
     public static func read(from url: URL) throws -> KeyVault {
-        guard let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int else {
-            throw Failure.corrupted
+        var coordinationError: NSError?
+        var result: Result<Data, Error> = .failure(Failure.unreadable("sin lectura"))
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { url in
+            result = Result {
+                let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
+                guard size <= maxFileSize else { throw Failure.tooLarge }
+                return try Data(contentsOf: url)
+            }
         }
-        guard size <= maxFileSize else { throw Failure.tooLarge }
-        guard let vault = try? JSONDecoder().decode(KeyVault.self, from: Data(contentsOf: url)) else {
-            throw Failure.corrupted
+        if let coordinationError { throw Failure.unreadable(coordinationError.localizedDescription) }
+        let data: Data
+        do {
+            data = try result.get()
+        } catch let failure as Failure {
+            throw failure
+        } catch {
+            throw Failure.unreadable(error.localizedDescription)
         }
+        guard let vault = try? JSONDecoder().decode(KeyVault.self, from: data) else { throw Failure.notAVault }
         return vault
     }
 

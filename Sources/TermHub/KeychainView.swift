@@ -589,6 +589,20 @@ private struct TermHubKeysPane: View {
         }
     }
 
+    private static func describeRestore(_ error: any Error) -> String {
+        switch error {
+        case KeyVault.Failure.wrongPassphrase: "Passphrase incorrecta."
+        case KeyVault.Failure.notAVault: "Ese archivo no es un respaldo de TermHub (\(KeyVault.fileName))."
+        case KeyVault.Failure.unreadable(let reason):
+            "No se pudo leer el archivo: \(reason). Si está en la nube, ábrelo en Finder para que se descargue y reintenta."
+        case KeyVault.Failure.tooLarge: "El archivo es demasiado grande para ser un respaldo de TermHub."
+        case KeyVault.Failure.unsupported: "El respaldo es de una versión de TermHub más nueva."
+        case KeyVault.Failure.corrupted: "El respaldo está dañado o fue modificado: no se restauró nada."
+        case let failure as AgentKeyStore.Failure: "No se pudo guardar en el Keychain: \(failure)."
+        default: "No se pudo restaurar: \(error)"
+        }
+    }
+
     private func restore() {
         let panel = NSOpenPanel()
         panel.allowsOtherFileTypes = true
@@ -602,10 +616,8 @@ private struct TermHubKeysPane: View {
                 do {
                     let added = try await agent.restore(from: file, passphrase: passphrase)
                     message = added == 0 ? "Todas las llaves del respaldo ya estaban." : "Restauradas \(added) llave(s)."
-                } catch KeyVault.Failure.wrongPassphrase {
-                    message = "Passphrase incorrecta."
                 } catch {
-                    message = "No se pudo restaurar: \(error)"
+                    message = Self.describeRestore(error)
                 }
             }
         }
