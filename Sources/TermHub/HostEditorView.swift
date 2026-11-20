@@ -51,6 +51,25 @@ struct HostEditorView: View {
     @State private var unresolvedPin: String?
     @State private var hasStoredPassword = false
     @State private var error: String?
+    @State private var testing = false
+    @State private var testResult: TestResult?
+
+    /// Resultado de "Probar conexión" que se muestra bajo el formulario.
+    struct TestResult {
+        var ok: Bool
+        var text: String
+        /// Llave del servidor desconocida: huellas para comparar y botón para confiar.
+        var fingerprints: [String] = []
+        /// El host exacto que se probó: "Confiar" reintenta con este, no con el formulario
+        /// actual, para no aceptar la llave de un host cuyas huellas no se vieron.
+        var host: ManagedHost? = nil
+    }
+
+    /// Cualquier cambio en el formulario invalida el resultado mostrado.
+    private var formSignature: [String] {
+        [alias, hostName, user, port, authentication.rawValue, identityFile, password,
+         String(signWithBitwarden), String(identitiesOnly), termHubKey?.uuidString ?? ""]
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -73,7 +92,14 @@ struct HostEditorView: View {
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red)
             }
+            if let testResult { testResultView(testResult) }
             HStack {
+                Button(action: { test(acceptNewHostKey: false) }) {
+                    Label("Probar conexión", systemImage: "bolt.horizontal")
+                }
+                .disabled(alias.isEmpty || hostName.isEmpty || testing)
+                .help("Conecta con estos datos y cierra en seguida, sin guardar")
+                if testing { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Cancelar", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -85,6 +111,7 @@ struct HostEditorView: View {
         .padding(20)
         .frame(width: 480)
         .onAppear(perform: load)
+        .onChange(of: formSignature) { testResult = nil }
     }
 
     @ViewBuilder
@@ -180,17 +207,91 @@ struct HostEditorView: View {
         }
     }
 
-    private func save() {
+    private func testResultView(_ result: TestResult) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(result.text, systemImage: result.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                .foregroundStyle(result.ok ? .green : (result.fingerprints.isEmpty ? .red : .orange))
+                .fixedSize(horizontal: false, vertical: true)
+            if let tested = result.host {
+                if result.fingerprints.isEmpty {
+                    Text("No se pudieron leer las huellas del servidor: conéctate una vez desde una pestaña para verificarla.")
+                        .font(.caption).foregroundStyle(Theme.secondaryText)
+                } else {
+                    Text("Compara estas huellas con las del servidor (p. ej. ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub) "
+                         + "antes de confiar. Se leen conectando directo a \(tested.hostName), sin saltos (ProxyJump).")
+                        .font(.caption).foregroundStyle(Theme.secondaryText)
+                    ForEach(result.fingerprints, id: \.self) {
+                        Text($0).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
+                    Button("Confiar en esta llave y probar") { run(tested, acceptNewHostKey: true) }.disabled(testing)
+                }
+            }
+        }
+        .font(.callout)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+    }
+
+    private func test(acceptNewHostKey: Bool) {
+        error = nil
+        guard let host = makeHost() else { return }
+        do {
+            try host.validate()
+        } catch {
+            self.error = "Revisa los datos: \(error)"
+            return
+        }
+        run(host, acceptNewHostKey: acceptNewHostKey)
+    }
+
+    private func run(_ host: ManagedHost, acceptNewHostKey: Bool) {
+        let askpass = Bundle.main.executableURL.map { (executable: $0.path, account: mode.original?.alias ?? host.alias) }
+        let typed = authentication == .password ? password : nil
+        if host.passwordAuth, typed?.isEmpty ?? true, !hasStoredPassword {
+            error = "Escribe la contraseña para probar."
+            return
+        }
+        testing = true
+        testResult = nil
+        Task {
+            defer { testing = false }
+            do {
+                switch try await ConnectionTest.run(host, acceptNewHostKey: acceptNewHostKey, askpass: askpass, password: typed) {
+                case .success(let seconds):
+                    testResult = TestResult(ok: true, text: "Conexión correcta (\(String(format: "%.1f", seconds)) s).")
+                case .unknownHostKey:
+                    let prints = (try? await ConnectionTest.hostKeyFingerprints(host)) ?? []
+                    testResult = TestResult(ok: false, text: "TermHub aún no conoce la llave de este servidor.",
+                                            fingerprints: prints, host: host)
+                case .changedHostKey:
+                    testResult = TestResult(ok: false, text: "¡La llave del servidor cambió! Puede ser una reinstalación o "
+                        + "alguien suplantándolo. Verifícalo y, si es legítimo, olvida el host en Known Hosts.")
+                case .authenticationFailed(let detail):
+                    testResult = TestResult(ok: false, text: "El servidor responde, pero rechazó la autenticación: \(detail)")
+                case .unreachable(let detail):
+                    testResult = TestResult(ok: false, text: "No se pudo llegar al servidor: \(detail)")
+                case .failed(let detail):
+                    testResult = TestResult(ok: false, text: "Falló: \(detail)")
+                }
+            } catch {
+                testResult = TestResult(ok: false, text: "No se pudo probar: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// El host tal como quedaría al guardar; `nil` (con `error`) si el formulario no es válido.
+    private func makeHost() -> ManagedHost? {
         let trimmedPort = port.trimmingCharacters(in: .whitespaces)
         guard trimmedPort.isEmpty || Int(trimmedPort) != nil else {
             error = "Puerto inválido (1-65535)."
-            return
+            return nil
         }
         let trimmedUser = user.trimmingCharacters(in: .whitespaces)
         let trimmedKey = identityFile.trimmingCharacters(in: .whitespaces)
         if authentication == .keyFile, trimmedKey.isEmpty {
             error = "Elige o escribe la ruta de la llave."
-            return
+            return nil
         }
         // La `.pub` en ~/.ssh hace que ssh pida al agente exactamente esa llave.
         var pinnedKey = authentication == .termhub && termHubKey == nil ? unresolvedPin : nil
@@ -199,10 +300,10 @@ struct HostEditorView: View {
                 pinnedKey = (try store.agent.writePublicKey(key).path as NSString).abbreviatingWithTildeInPath
             } catch {
                 self.error = "No se pudo escribir la llave pública: \(error.localizedDescription)"
-                return
+                return nil
             }
         }
-        let host = ManagedHost(
+        return ManagedHost(
             alias: alias.trimmingCharacters(in: .whitespaces),
             hostName: hostName.trimmingCharacters(in: .whitespaces),
             user: trimmedUser.isEmpty ? nil : trimmedUser,
@@ -213,6 +314,10 @@ struct HostEditorView: View {
             passwordAuth: authentication == .password,
             useTermHubAgent: authentication == .termhub
         )
+    }
+
+    private func save() {
+        guard let host = makeHost() else { return }
         if let message = store.saveHost(host, replacing: mode.original?.alias, importing: mode.importedAlias,
                                         password: authentication == .password ? password : nil) {
             error = message

@@ -31,10 +31,13 @@ enum AskpassMode {
 
         if kind == nil, Askpass.isStoredPasswordPrompt(prompt, user: user, hostName: hostName),
            Askpass.consumeStoredPasswordAttempt(parent: getppid(), directory: FileManager.default.temporaryDirectory),
-           let password = try? KeychainStore().password(for: alias) {
+           // La escrita en "Probar conexión" antes de guardar; si no, la del Keychain.
+           let password = environment[ConnectionTest.secretVariable] ?? (try? KeychainStore().password(for: alias)) {
             answer(password)
         }
 
+        // "Probar conexión": nada de diálogos, solo la contraseña de arriba.
+        if environment[ConnectionTest.noUIVariable] != nil { exit(1) }
         NSApplication.shared.setActivationPolicy(.accessory)
         NSApp.finishLaunching()
         NSApp.activate()
