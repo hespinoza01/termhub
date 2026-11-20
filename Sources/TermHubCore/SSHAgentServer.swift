@@ -10,6 +10,23 @@ public final class SSHAgentServer: @unchecked Sendable {
     public struct SignRequest: Sendable {
         public let key: StoredKey
         public let peerPID: pid_t
+        /// `LOCAL_PEERTOKEN` del proceso que abrió la conexión (32 bytes). Identifica
+        /// ese proceso aunque luego haga `exec` (el pidversion cambia).
+        public var peerAuditToken: Data? = nil
+        /// ssh ligó la conexión a su sesión (`session-bind@openssh.com`) para autenticarse
+        /// él mismo, sin reenvío. `false` si no lo hizo o si llegó por `ForwardAgent`.
+        public var boundForAuthentication = false
+    }
+
+    /// Estado de una conexión al agente.
+    struct Connection {
+        var peerPID: pid_t = 0
+        var peerAuditToken: Data?
+        var bound = false
+        /// Alguna vez llegó un `session-bind` con `is_forwarding`, o uno que no fue el primer
+        /// mensaje: nunca vuelve a `false`.
+        var forwarded = false
+        var messages = 0
     }
 
     public enum Failure: Error, Equatable {
@@ -29,6 +46,8 @@ public final class SSHAgentServer: @unchecked Sendable {
         static let identitiesAnswer: UInt8 = 12
         static let signRequest: UInt8 = 13
         static let signResponse: UInt8 = 14
+        static let success: UInt8 = 6
+        static let extensionRequest: UInt8 = 27
     }
 
     public let socketPath: String
@@ -199,14 +218,20 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     private func serve(_ client: Int32) {
-        let pid = Self.peerPID(client)
+        var connection = Connection(peerPID: Self.peerPID(client), peerAuditToken: Self.peerAuditToken(client))
         while let message = Self.readMessage(client) {
-            let reply = handle(message, peerPID: pid)
+            let reply = handle(message, connection: &connection)
             guard Self.writeMessage(client, reply) else { return }
         }
     }
 
     func handle(_ message: Data, peerPID: pid_t) -> Data {
+        var connection = Connection(peerPID: peerPID)
+        return handle(message, connection: &connection)
+    }
+
+    func handle(_ message: Data, connection: inout Connection) -> Data {
+        connection.messages += 1
         var reader = SSHWireReader(message)
         guard let type = try? reader.uint8() else { return Data([Message.failure]) }
         switch type {
@@ -227,7 +252,9 @@ public final class SSHAgentServer: @unchecked Sendable {
             else { return Data([Message.failure]) }
             // Con la misma llave guardada dos veces, basta que una pida confirmación.
             if matches.contains(where: \.confirm) {
-                guard waitForConfirmation(SignRequest(key: stored, peerPID: peerPID)), isRunning else {
+                let request = SignRequest(key: stored, peerPID: connection.peerPID, peerAuditToken: connection.peerAuditToken,
+                                          boundForAuthentication: connection.bound && !connection.forwarded)
+                guard waitForConfirmation(request), isRunning else {
                     return Data([Message.failure])
                 }
             }
@@ -238,6 +265,21 @@ public final class SSHAgentServer: @unchecked Sendable {
             answer.uint8(Message.signResponse)
             answer.string(signature)
             return answer.data
+        case Message.extensionRequest:
+            // session-bind@openssh.com (OpenSSH ≥ 8.9): ssh avisa a qué sesión liga la
+            // conexión y si es un reenvío (`ssh -A`). Solo se registra; firmar sigue igual.
+            guard (try? reader.text()) == "session-bind@openssh.com",
+                  (try? reader.string()) != nil, (try? reader.string()) != nil, (try? reader.string()) != nil,
+                  let forwarding = try? reader.uint8(), reader.isAtEnd
+            else { return Data([Message.failure]) }
+            // El ssh que se autentica él mismo manda un solo bind y como primer mensaje.
+            // Cualquier otro (reenvío, bind tardío o repetido) deja la conexión sin confianza.
+            if forwarding == 0, connection.messages == 1, !connection.bound {
+                connection.bound = true
+            } else {
+                connection.forwarded = true
+            }
+            return Data([Message.success])
         default:
             return Data([Message.failure])
         }
@@ -298,6 +340,15 @@ public final class SSHAgentServer: @unchecked Sendable {
             offset += written
         }
         return true
+    }
+
+    /// `LOCAL_PEERTOKEN`: audit token del proceso al conectarse.
+    static func peerAuditToken(_ fd: Int32) -> Data? {
+        var token = audit_token_t()
+        var length = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
+              length == socklen_t(MemoryLayout<audit_token_t>.size) else { return nil }
+        return withUnsafeBytes(of: token) { Data($0) }
     }
 
     /// `LOCAL_PEERPID`: el pid del proceso conectado, para mostrarlo al confirmar.

@@ -71,7 +71,10 @@ final class AgentService: ObservableObject {
 
     /// Pregunta antes de firmar con una llave marcada «confirmar cada uso».
     private static func confirm(_ request: SSHAgentServer.SignRequest) async -> Bool {
-        await MainActor.run {
+        // Conexiones abiertas por la propia app: el usuario ya eligió conectarse.
+        // Solo si ssh se ligó a su propia sesión (no un reenvío `ssh -A`).
+        if request.boundForAuthentication, PeerTrust.isAppSSH(auditToken: request.peerAuditToken) { return true }
+        return await MainActor.run {
             let alert = NSAlert()
             alert.messageText = "¿Usar la llave «\(request.key.name)»?"
             alert.informativeText = "\(processDescription(request.peerPID)) pide firmar con ella para autenticarse.\n\n"
