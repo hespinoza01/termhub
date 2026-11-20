@@ -282,6 +282,8 @@ private struct TermHubKeysPane: View {
     @State private var message: String?
     @State private var deleting: StoredKey?
     @State private var passphrasePrompt: PassphrasePrompt?
+    @State private var pasting = false
+    @State private var pendingPaste: PastedKey?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -291,7 +293,7 @@ private struct TermHubKeysPane: View {
             if let error = agent.lastError { Text(error).font(.callout).foregroundStyle(.red) }
             if agent.keys.isEmpty {
                 ContentUnavailableView("Sin llaves", systemImage: "key",
-                                       description: Text("Genera una o importa un archivo de llave de OpenSSH."))
+                                       description: Text("Genera una, pega su texto o importa un archivo de llave de OpenSSH."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -318,6 +320,19 @@ private struct TermHubKeysPane: View {
             }
         } message: {
             Text("Se borra la privada de este Mac. El respaldo cifrado, si lo hay, la conserva: así puedes recuperarla.")
+        }
+        .sheet(isPresented: $pasting, onDismiss: {
+            // La hoja de passphrase solo puede abrirse cuando esta ya se cerró.
+            guard let pasted = pendingPaste else { return }
+            pendingPaste = nil
+            importText(pasted.privateKey, name: pasted.name, title: "Passphrase de «\(pasted.name)»",
+                       expectedPublic: pasted.publicKey)
+        }) {
+            PasteKeySheet(defaultName: agent.uniqueName("pegada"),
+                          takenNames: Set(agent.keys.map { $0.name.lowercased() })) { pasted in
+                pendingPaste = pasted
+                pasting = false
+            }
         }
         .sheet(item: $passphrasePrompt) { prompt in
             PassphraseSheet(prompt: prompt) { passphrase in
@@ -356,6 +371,7 @@ private struct TermHubKeysPane: View {
             }
             .labelsHidden().frame(width: 130)
             Button("Generar", action: generate).buttonStyle(.borderedProminent).tint(Theme.accent).disabled(busy)
+            Button("Pegar llave…") { pasting = true }.disabled(busy)
             Button("Importar archivo…", action: importFile).disabled(busy)
             if busy { ProgressView().controlSize(.small) }
         }
@@ -420,26 +436,40 @@ private struct TermHubKeysPane: View {
         }
         let base = url.lastPathComponent.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }
         let name = AgentService.isValidName(base) ? base : "importada"
+        importText(text, name: name, title: "Passphrase de \(url.lastPathComponent)", expectedPublic: nil)
+    }
+
+    /// Llave de un archivo o pegada a mano; pide la passphrase si viene cifrada.
+    private func importText(_ text: String, name: String, title: String, expectedPublic: PublicKeyLine?) {
         do {
             if try OpenSSHKeyFile.isEncrypted(text) {
-                passphrasePrompt = PassphrasePrompt(title: "Passphrase de \(url.lastPathComponent)", confirm: false) {
-                    finishImport(text, passphrase: $0, name: name)
+                passphrasePrompt = PassphrasePrompt(title: title, confirm: false) {
+                    finishImport(text, passphrase: $0, name: name, expectedPublic: expectedPublic)
                 }
             } else {
-                finishImport(text, passphrase: nil, name: name)
+                finishImport(text, passphrase: nil, name: name, expectedPublic: expectedPublic)
             }
         } catch {
             message = describe(error)
         }
     }
 
-    private func finishImport(_ text: String, passphrase: String?, name: String) {
+    private func finishImport(_ text: String, passphrase: String?, name: String, expectedPublic: PublicKeyLine?) {
         busy = true
         Task {
             defer { busy = false }
             do {
                 // bcrypt_pbkdf tarda: fuera del hilo principal.
-                let key = try await Task.detached { try OpenSSHKeyFile.parse(text, passphrase: passphrase) }.value
+                var key = try await Task.detached { try OpenSSHKeyFile.parse(text, passphrase: passphrase) }.value
+                if let expectedPublic {
+                    guard expectedPublic.blob == key.publicBlob else {
+                        message = "La llave pública no corresponde a la privada: no se guardó nada."
+                        return
+                    }
+                    if key.comment.isEmpty, AgentService.isValidComment(expectedPublic.comment) {
+                        key.comment = expectedPublic.comment
+                    }
+                }
                 guard !agent.keys.contains(where: { $0.publicBlob == key.publicBlob }) else {
                     message = "Esa llave ya está en TermHub."
                     return
@@ -586,6 +616,125 @@ private func writePrivateFile(_ data: Data, to url: URL) throws {
     guard written == data.count, rename(temporary.path, url.path) == 0 else {
         unlink(temporary.path)
         throw CocoaError(.fileWriteUnknown)
+    }
+}
+
+// MARK: - Pegar llave
+
+/// Línea `tipo base64 [comentario]` de una llave pública.
+struct PublicKeyLine {
+    let blob: Data
+    let comment: String
+
+    init?(_ text: String) {
+        let fields = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(maxSplits: 2, whereSeparator: \.isWhitespace).map(String.init)
+        guard fields.count >= 2, let blob = Data(base64Encoded: fields[1]) else { return nil }
+        self.blob = blob
+        comment = fields.count > 2 ? fields[2] : ""
+    }
+}
+
+struct PastedKey {
+    let name: String
+    let privateKey: String
+    let publicKey: PublicKeyLine?
+}
+
+/// Hoja para escribir o pegar el texto de una llave privada de OpenSSH, con la
+/// pública opcional para comprobar que corresponden. También acepta soltar el archivo.
+private struct PasteKeySheet: View {
+    let takenNames: Set<String>
+    let done: (PastedKey?) -> Void
+    @State private var name: String
+    @State private var privateKey = ""
+    @State private var publicKey = ""
+    @State private var error: String?
+    /// El mismo tope que al importar un archivo.
+    private static let maxSize = 64 * 1024
+
+    init(defaultName: String, takenNames: Set<String>, done: @escaping (PastedKey?) -> Void) {
+        self.takenNames = takenNames
+        self.done = done
+        _name = State(initialValue: defaultName)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Pegar llave").font(.headline)
+            TextField("Nombre", text: $name).textFieldStyle(.roundedBorder)
+            Text("Llave privada").font(.callout)
+            editor($privateKey, placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----", height: 160)
+                .dropDestination(for: URL.self) { urls, _ in load(urls.first) }
+            Text("Llave pública (opcional, para comprobar que corresponde)").font(.callout)
+            editor($publicKey, placeholder: "ssh-ed25519 AAAA… usuario@equipo", height: 54)
+            Text("También puedes soltar el archivo de la llave privada sobre el recuadro. Si está cifrada, "
+                 + "se pide la passphrase al guardar.")
+                .font(.caption).foregroundStyle(Theme.secondaryText)
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancelar") { done(nil) }.keyboardShortcut(.cancelAction)
+                Button("Guardar", action: save).keyboardShortcut(.defaultAction)
+                    .disabled(privateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func editor(_ text: Binding<String>, placeholder: String, height: CGFloat) -> some View {
+        TextEditor(text: text)
+            .font(.system(.caption, design: .monospaced))
+            .autocorrectionDisabled()
+            .scrollContentBackground(.hidden)
+            .padding(4)
+            .frame(height: height)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
+            .overlay(alignment: .topLeading) {
+                if text.wrappedValue.isEmpty {
+                    Text(placeholder).font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.tertiary).padding(9).allowsHitTesting(false)
+                }
+            }
+    }
+
+    private func load(_ url: URL?) -> Bool {
+        guard let url, let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maxSize,
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            error = "No parece un archivo de llave."
+            return false
+        }
+        privateKey = text
+        error = nil
+        return true
+    }
+
+    private func save() {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        guard AgentService.isValidName(name) else {
+            error = "Nombre inválido: letras, números, punto, guion y guion bajo; sin empezar con punto o guion."
+            return
+        }
+        // Antes de cerrar la hoja, para no perder el texto pegado.
+        guard !takenNames.contains(name.lowercased()) else {
+            error = "Ya hay una llave llamada «\(name)»: elige otro nombre."
+            return
+        }
+        guard privateKey.utf8.count <= Self.maxSize else {
+            error = "El texto es demasiado grande para ser una llave."
+            return
+        }
+        var expected: PublicKeyLine?
+        if !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let line = PublicKeyLine(publicKey) else {
+                error = "La llave pública no tiene el formato «tipo AAAA… comentario»."
+                return
+            }
+            expected = line
+        }
+        done(PastedKey(name: name, privateKey: privateKey, publicKey: expected))
     }
 }
 
