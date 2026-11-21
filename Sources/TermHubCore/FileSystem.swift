@@ -45,6 +45,8 @@ public enum FileSystemError: Error, Equatable, Sendable {
     case tooLarge(Int64)
     case notFound(String)
     case notADirectory(String)
+    /// El destino de crear o renombrar ya existe (no se pisa).
+    case alreadyExists(String)
     /// Sin conexión: la sesión SSH aún no autenticó o ya se cerró.
     case unavailable
     /// Mensaje del sistema o de `sftp`.
@@ -57,6 +59,7 @@ public enum FileSystemError: Error, Equatable, Sendable {
             "El archivo pesa \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)); es demasiado grande para el editor."
         case .notFound(let path): "No existe \(path)."
         case .notADirectory(let path): "\(path) no es una carpeta."
+        case .alreadyExists(let path): "Ya existe \(path)."
         case .unavailable: "La conexión con el servidor no está disponible."
         case .failed(let message): message
         }
@@ -77,4 +80,20 @@ public protocol FileSystem: Sendable {
     func write(_ data: Data, to path: String, replacing original: Data?) async throws
     /// Archivo local para abrir con otra app (en remoto, una copia descargada).
     func localCopy(of path: String) async throws -> URL
+    /// `true` si hay algo en la ruta (también un enlace roto).
+    func exists(_ path: String) async throws -> Bool
+    /// Crea una carpeta; lanza `alreadyExists` si ya hay algo con ese nombre.
+    func makeDirectory(_ path: String) async throws
+    /// Mueve o renombra sin reemplazar: lanza `alreadyExists` si el destino existe.
+    func rename(_ path: String, to destination: String) async throws
+    /// Borra un archivo o enlace; una carpeta solo si está vacía, salvo con `recursive`.
+    /// Nunca borra `/`.
+    func delete(_ path: String, recursive: Bool) async throws
+}
+
+extension FileSystem {
+    /// `/` o una ruta vacía: ningún borrado la acepta.
+    static func isProtectedFromDeletion(_ path: String) -> Bool {
+        FilePaths.normalized(path) == "/" || path.isEmpty
+    }
 }

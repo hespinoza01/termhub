@@ -72,7 +72,7 @@ public struct LocalFileSystem: FileSystem {
             try handle.write(contentsOf: data)
             try handle.synchronize()
             try handle.close()
-            guard rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            guard Darwin.rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
             try? fileManager.removeItem(at: temporary)
             throw Self.translate(error, path: path)
@@ -81,6 +81,46 @@ public struct LocalFileSystem: FileSystem {
 
     public func localCopy(of path: String) async throws -> URL {
         URL(fileURLWithPath: path)
+    }
+
+    public func exists(_ path: String) async throws -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0
+    }
+
+    public func makeDirectory(_ path: String) async throws {
+        guard mkdir(path, 0o755) == 0 else { throw Self.posix(errno, path: path) }
+    }
+
+    /// `renamex_np` con `RENAME_EXCL`: atómico y sin pisar lo que haya en el destino.
+    public func rename(_ path: String, to destination: String) async throws {
+        guard renamex_np(path, destination, UInt32(RENAME_EXCL)) == 0 else {
+            throw Self.posix(errno, path: errno == EEXIST ? destination : path)
+        }
+    }
+
+    public func delete(_ path: String, recursive: Bool) async throws {
+        guard !Self.isProtectedFromDeletion(path) else { throw FileSystemError.failed("TermHub no borra /.") }
+        var info = stat()
+        guard lstat(path, &info) == 0 else { throw Self.posix(errno, path: path) }
+        let isDirectory = info.st_mode & S_IFMT == S_IFDIR
+        if isDirectory && recursive {
+            do { try FileManager.default.removeItem(atPath: path) } catch { throw Self.translate(error, path: path) }
+        } else if isDirectory {
+            guard rmdir(path) == 0 else { throw Self.posix(errno, path: path) }
+        } else {
+            guard unlink(path) == 0 else { throw Self.posix(errno, path: path) }
+        }
+    }
+
+    static func posix(_ code: Int32, path: String) -> FileSystemError {
+        switch code {
+        case ENOENT: .notFound(path)
+        case EEXIST: .alreadyExists(path)
+        case ENOTDIR: .notADirectory(path)
+        case ENOTEMPTY: .failed("\(path) no está vacía.")
+        default: .failed(String(cString: strerror(code)))
+        }
     }
 
     static func translate(_ error: Error, path: String) -> FileSystemError {

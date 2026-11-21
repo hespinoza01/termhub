@@ -28,6 +28,8 @@ public struct RemoteFileSystem: FileSystem {
         static let tooLarge: Int32 = 104
         static let isDirectory: Int32 = 105
         static let incomplete: Int32 = 106
+        static let exists: Int32 = 107
+        static let notEmpty: Int32 = 108
     }
 
     /// Lo que el rc del shell remoto imprima (motd, `echo` en `.bashrc`) va antes de esta
@@ -79,6 +81,35 @@ public struct RemoteFileSystem: FileSystem {
         try data.write(to: target, options: .atomic)
         try Self.quarantine(target)
         return target
+    }
+
+    public func exists(_ path: String) async throws -> Bool {
+        do {
+            _ = try await run(Self.existsScript(path), path: path)
+            return true
+        } catch FileSystemError.notFound {
+            return false
+        }
+    }
+
+    public func makeDirectory(_ path: String) async throws {
+        _ = try await run(Self.makeDirectoryScript(path), path: path)
+    }
+
+    public func rename(_ path: String, to destination: String) async throws {
+        guard Self.isCommandSafe(destination) else {
+            throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la usa por seguridad.")
+        }
+        do {
+            _ = try await run(Self.renameScript(path, to: destination), path: path)
+        } catch FileSystemError.alreadyExists {
+            throw FileSystemError.alreadyExists(destination)
+        }
+    }
+
+    public func delete(_ path: String, recursive: Bool) async throws {
+        guard !Self.isProtectedFromDeletion(path) else { throw FileSystemError.failed("TermHub no borra /.") }
+        _ = try await run(Self.deleteScript(path, recursive: recursive), path: path)
     }
 
     /// Marca la copia como descargada (`com.apple.quarantine`): Gatekeeper y las apps
@@ -159,6 +190,41 @@ public struct RemoteFileSystem: FileSystem {
             """
     }
 
+    /// `-L` además de `-e`: un enlace roto también "existe" (no se puede crear encima).
+    static func existsScript(_ path: String) -> String {
+        let p = quoted(path)
+        return "[ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)"
+    }
+
+    static func makeDirectoryScript(_ path: String) -> String {
+        let p = quoted(path)
+        return """
+            { [ -e \(p) ] || [ -L \(p) ]; } && exit \(Exit.exists)
+            mkdir -- \(p)
+            """
+    }
+
+    /// Sin pisar: si el destino aparece, falla en vez de reemplazarlo.
+    static func renameScript(_ path: String, to destination: String) -> String {
+        let (p, d) = (quoted(path), quoted(destination))
+        return """
+            [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
+            { [ -e \(d) ] || [ -L \(d) ]; } && exit \(Exit.exists)
+            mv -- \(p) \(d)
+            """
+    }
+
+    /// Un enlace se borra a sí mismo, nunca lo que apunta. Una carpeta sin `recursive`
+    /// solo si está vacía.
+    static func deleteScript(_ path: String, recursive: Bool) -> String {
+        let p = quoted(path)
+        let directory = recursive ? "rm -rf -- \(p)" : "rmdir -- \(p) 2>/dev/null || exit \(Exit.notEmpty)"
+        return """
+            [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
+            if [ -d \(p) ] && [ ! -L \(p) ]; then \(directory); else rm -f -- \(p); fi
+            """
+    }
+
     /// Un salto de línea (o NUL, ESC…) en una ruta no debe llegar a un comando: los
     /// nombres vienen del servidor y del OSC 7 remoto, así que no son de fiar.
     static func isCommandSafe(_ text: String) -> Bool {
@@ -201,6 +267,8 @@ public struct RemoteFileSystem: FileSystem {
         case Exit.isDirectory: throw FileSystemError.failed("\(path ?? "") es una carpeta.")
         case Exit.tooLarge: throw FileSystemError.tooLarge(Int64(stderr) ?? 0)
         case Exit.incomplete: throw FileSystemError.failed("El archivo no llegó completo al servidor; el original quedó intacto.")
+        case Exit.exists: throw FileSystemError.alreadyExists(path ?? "")
+        case Exit.notEmpty: throw FileSystemError.failed("\(path ?? "") no está vacía.")
         // 255: ssh no pudo usar el socket (la sesión se cerró).
         case 255: throw FileSystemError.unavailable
         default: throw FileSystemError.failed(stderr.isEmpty ? "El servidor respondió con código \(result.status)." : stderr)
