@@ -185,12 +185,13 @@ public final class TransferQueue {
         let task = Task { @MainActor [weak self] () -> ConflictDecision in
             _ = await previous?.value
             if let remembered = self?.rememberedChoice { return ConflictDecision(choice: remembered, applyToAll: true) }
-            return await resolver?(job) ?? ConflictDecision(choice: .skip, applyToAll: false)
+            let decision = await resolver?(job) ?? ConflictDecision(choice: .skip, applyToAll: false)
+            // Dentro de la cadena: la siguiente pregunta ya ve la respuesta recordada.
+            if decision.applyToAll { self?.rememberedChoice = decision.choice }
+            return decision
         }
         resolverTail = task
-        let decision = await task.value
-        if decision.applyToAll { rememberedChoice = decision.choice }
-        return decision.choice
+        return await task.value.choice
     }
 
     /// `nombre (2).ext`, `nombre (3).ext`… el primero que no exista.

@@ -210,7 +210,9 @@ public enum FileTransfer {
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-                DispatchQueue.global(qos: .userInitiated).async {
+                // Hilos propios y no de GCD: las lecturas bloquean mientras dura la transferencia y
+                // varias a la vez agotarían el pool compartido (y con él al resto de la app).
+                Thread.detachNewThread {
                     do {
                         try ssh.run()
                         watch.track(ssh)
@@ -228,8 +230,10 @@ public enum FileTransfer {
                     let errors = StreamBox()
                     let printed = StreamBox()
                     let group = DispatchGroup()
-                    DispatchQueue.global().async(group: group) {
+                    group.enter()
+                    Thread.detachNewThread {
                         errors.data = sshErr.fileHandleForReading.readDataToEndOfFile()
+                        group.leave()
                     }
                     var failure: Error?
                     switch direction {
@@ -240,8 +244,10 @@ public enum FileTransfer {
                         if localProcess != nil { try? localPipe.fileHandleForWriting.close() }
                     case .upload:
                         // stdout de ssh (marcador y poco más) se lee aparte para que no se llene.
-                        DispatchQueue.global().async(group: group) {
+                        group.enter()
+                        Thread.detachNewThread {
                             printed.data = sshOut.fileHandleForReading.readDataToEndOfFile()
+                            group.leave()
                         }
                         failure = pumpUpload(from: source ?? localPipe.fileHandleForReading,
                                              to: sshIn.fileHandleForWriting, watch: watch, progress: progress)
