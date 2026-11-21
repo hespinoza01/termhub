@@ -116,6 +116,14 @@ public final class TransferQueue {
         for job in jobs where !job.state.isFinished { cancel(job.id) }
     }
 
+    /// Total que se supo después de encolar (p. ej. el `du` de una carpeta remota).
+    public func setTotal(_ total: Int64, for id: UUID) {
+        update(id) {
+            $0.total = total
+            if case .running(let bytes, _, let speed) = $0.state { $0.state = .running(bytes: bytes, total: total, bytesPerSecond: speed) }
+        }
+    }
+
     /// Quita de la lista lo terminado.
     public func clearFinished() {
         jobs.removeAll { $0.state.isFinished }
