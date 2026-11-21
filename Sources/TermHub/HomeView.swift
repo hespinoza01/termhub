@@ -18,6 +18,8 @@ struct HomeView: View {
                     KeychainView()
                 case .portForwarding:
                     PortForwardingView(tunnels: store.tunnels)
+                case .sftp:
+                    SFTPView(sftp: store.sftp)
                 default:
                     PlaceholderSection(section: store.section)
                 }
