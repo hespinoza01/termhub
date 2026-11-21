@@ -16,12 +16,12 @@ struct SFTPView: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 FilePane(model: local, title: "Este Mac", isRemote: false, onDropPaths: { paths in download(paths) },
-                         onDropURLs: { _ in })
+                         onDropURLs: { _ in }, onRetry: { local.refresh() })
                 transferButtons
                 VStack(spacing: 0) {
                     hostBar
                     FilePane(model: remote, title: host.isEmpty ? "Servidor" : host, isRemote: true,
-                             onDropPaths: { _ in }, onDropURLs: { urls in upload(urls) })
+                             onDropPaths: { _ in }, onDropURLs: { urls in upload(urls) }, onRetry: { connect(host) })
                 }
             }
             Divider()
@@ -37,7 +37,10 @@ struct SFTPView: View {
                 }
             }
         }
-        .sheet(item: $sftp.pendingConflict) { pending in
+        .sheet(item: $sftp.pendingConflict, onDismiss: {
+            // Cerrada sin responder: se salta, para no dejar la cola detenida.
+            if sftp.pendingConflict != nil { sftp.resolveConflict(.init(choice: .skip, applyToAll: false)) }
+        }) { pending in
             ConflictSheet(job: pending.job) { sftp.resolveConflict($0) }
         }
     }
@@ -53,7 +56,11 @@ struct SFTPView: View {
             connectionStatus
             Spacer()
             if !host.isEmpty {
-                Button { sftp.disconnect(host); remote.attach(nil) } label: { Image(systemName: "xmark.circle") }
+                Button {
+                    sftp.disconnect(host)
+                    sftp.activeHost = nil
+                    remote.attach(nil)
+                } label: { Image(systemName: "xmark.circle") }
                     .buttonStyle(.borderless).help("Desconectar")
             }
         }
@@ -93,12 +100,17 @@ struct SFTPView: View {
 
     private func connect(_ alias: String) {
         host = alias
+        sftp.activeHost = alias.isEmpty ? nil : alias
         remote.attach(nil)
         guard !alias.isEmpty else { return }
         Task {
             do {
-                remote.attach(try await sftp.remoteFileSystem(alias))
+                let fileSystem = try await sftp.remoteFileSystem(alias)
+                // Si mientras conectaba se eligió otro host, esta conexión ya no es la del panel.
+                guard host == alias else { return }
+                remote.attach(fileSystem)
             } catch {
+                guard host == alias else { return }
                 remote.error = (error as? FileSystemError)?.message ?? error.localizedDescription
             }
         }
@@ -139,6 +151,7 @@ private struct FilePane: View {
     let isRemote: Bool
     let onDropPaths: ([String]) -> Void
     let onDropURLs: ([URL]) -> Void
+    let onRetry: () -> Void
     @State private var creatingFolder = false
     @State private var renaming: FileEntry?
     @State private var newName = ""
@@ -148,6 +161,18 @@ private struct FilePane: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if let message = model.operationError {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(message).lineLimit(2)
+                    Spacer()
+                    Button { model.operationError = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                }
+                .font(.system(size: 11))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.orange.opacity(0.12))
+            }
             columns
             Divider()
             content
@@ -226,7 +251,7 @@ private struct FilePane: View {
             } description: {
                 Text(error)
             } actions: {
-                Button("Reintentar") { model.refresh() }
+                Button("Reintentar", action: onRetry)
             }
             .frame(maxHeight: .infinity)
         } else if model.isLoading && model.entries.isEmpty {

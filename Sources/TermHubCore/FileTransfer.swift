@@ -109,43 +109,54 @@ public enum FileTransfer {
     static func uploadDirectory(_ source: URL, to remote: RemoteFileSystem, path: String, replace: Bool,
                                 guardExisting: String, progress: @escaping Progress) async throws {
         let destination = RemoteFileSystem.quoted(path)
-        let parent = RemoteFileSystem.quoted(FilePaths.parent(path))
         let name = RemoteFileSystem.quoted(source.lastPathComponent)
+        // El temporal lo nombra el cliente: así se puede borrar ante cualquier fallo, aunque
+        // el servidor no haya llegado a responder.
+        let staging = FilePaths.join(FilePaths.parent(path), ".termhub-up-\(UUID().uuidString.lowercased())")
+        let t = RemoteFileSystem.quoted(staging)
         let extract = """
             \(guardExisting)
-            t=$(mktemp -d \(parent)/.termhub-up.XXXXXX) || exit 1
-            trap 'rm -rf -- "$t"; exit 1' HUP INT TERM
-            tar -xf - -C "$t" || { rm -rf -- "$t"; exit \(RemoteFileSystem.Exit.incomplete); }
-            [ -d "$t"/\(name) ] || { rm -rf -- "$t"; exit \(RemoteFileSystem.Exit.incomplete); }
-            printf %s "$t"
+            mkdir -m 700 -- \(t) || exit 1
+            trap 'rm -rf -- \(t); exit 1' HUP INT TERM
+            tar -xf - -C \(t) || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
+            [ -d \(t)/\(name) ] || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
             """
         let tar = Process()
         tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         tar.arguments = ["-cf", "-", "-C", source.deletingLastPathComponent().path, "--", source.lastPathComponent]
         // Sin archivos `._*` de metadatos de macOS en el servidor.
         tar.environment = ["COPYFILE_DISABLE": "1"]
-        let output = try await stream(remote, script: extract, paths: [path, source.lastPathComponent], localProcess: tar,
-                                      direction: .upload, progress: progress)
-        // El temporal debe ser el que creó el script: junto al destino y con el prefijo propio.
-        let staging = String(decoding: output, as: UTF8.self)
-        let expectedPrefix = FilePaths.join(FilePaths.parent(path), ".termhub-up.")
-        guard staging.hasPrefix(expectedPrefix), !staging.dropFirst(expectedPrefix.count).contains("/"),
-              RemoteFileSystem.isCommandSafe(staging) else {
-            throw FileSystemError.failed("El servidor no confirmó la carpeta subida.")
+        do {
+            try await stream(remote, script: extract, paths: [path, staging, source.lastPathComponent], localProcess: tar,
+                             direction: .upload, progress: progress)
+            try Task.checkCancellation()
+            // Reemplazo sin perder el original si `mv` falla: el viejo se aparta y se
+            // restaura, o se borra al final.
+            let old = RemoteFileSystem.quoted(staging + ".old")
+            let commit = """
+                [ -d \(t)/\(name) ] || exit \(RemoteFileSystem.Exit.incomplete)
+                \(replace ? "{ [ -e \(destination) ] || [ -L \(destination) ]; } && { mv -- \(destination) \(old) || exit 1; }"
+                          : guardExisting)
+                if mv -- \(t)/\(name) \(destination); then rm -rf -- \(old) \(t); else
+                  { [ -e \(old) ] || [ -L \(old) ]; } && mv -- \(old) \(destination); rm -rf -- \(t); exit 1; fi
+                """
+            let arguments = try remote.sshArguments(commit, paths: [path, staging])
+            let result = try await RemoteFileSystem.execute("/usr/bin/ssh", arguments: arguments, input: Data(), timeout: 120)
+            guard result.status == 0 else {
+                throw RemoteFileSystem.error(status: result.status,
+                                             stderr: String(decoding: result.stderr, as: UTF8.self), path: path)
+            }
+        } catch {
+            await removeRemote(staging, in: remote)
+            throw error
         }
-        let t = RemoteFileSystem.quoted(staging)
-        let commit = """
-            [ -d \(t)/\(name) ] || exit \(RemoteFileSystem.Exit.incomplete)
-            \(replace ? "rm -rf -- \(destination)" : guardExisting.replacingOccurrences(of: "exit \(RemoteFileSystem.Exit.exists)", with: "{ rm -rf -- \(t); exit \(RemoteFileSystem.Exit.exists); }"))
-            mv -- \(t)/\(name) \(destination) || { rm -rf -- \(t); exit 1; }
-            rm -rf -- \(t)
-            """
-        let arguments = try remote.sshArguments(commit, paths: [path, staging])
-        let result = try await RemoteFileSystem.execute("/usr/bin/ssh", arguments: arguments, input: Data(), timeout: 120)
-        guard result.status == 0 else {
-            throw RemoteFileSystem.error(status: result.status,
-                                         stderr: String(decoding: result.stderr, as: UTF8.self), path: path)
-        }
+    }
+
+    /// Borra un temporal remoto propio, sin esperar mucho ni fallar.
+    static func removeRemote(_ staging: String, in remote: RemoteFileSystem) async {
+        guard let arguments = try? remote.sshArguments("rm -rf -- \(RemoteFileSystem.quoted(staging))", paths: [staging])
+        else { return }
+        _ = try? await RemoteFileSystem.execute("/usr/bin/ssh", arguments: arguments, input: Data(), timeout: 30)
     }
 
     // MARK: Tamaños

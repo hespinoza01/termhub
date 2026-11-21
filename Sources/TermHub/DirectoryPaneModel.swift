@@ -10,7 +10,10 @@ final class DirectoryPaneModel: ObservableObject {
     @Published private(set) var directory = ""
     @Published private(set) var entries: [FileEntry] = []
     @Published private(set) var isLoading = false
+    /// Error al listar (reemplaza la lista).
     @Published var error: String?
+    /// Error de una operación (crear, renombrar, borrar): se muestra encima de la lista.
+    @Published var operationError: String?
     @Published var selection: Set<String> = []
     @Published var showHidden = false
     private(set) var home = ""
@@ -77,7 +80,7 @@ final class DirectoryPaneModel: ObservableObject {
 
     func makeDirectory(named name: String) async {
         guard let fileSystem, Self.isValidName(name) else {
-            error = "Nombre inválido: sin / ni caracteres de control."
+            operationError = "Nombre inválido: sin / ni caracteres de control."
             return
         }
         await perform { try await fileSystem.makeDirectory(FilePaths.join(self.directory, name)) }
@@ -85,7 +88,7 @@ final class DirectoryPaneModel: ObservableObject {
 
     func rename(_ entry: FileEntry, to name: String) async {
         guard let fileSystem, Self.isValidName(name) else {
-            error = "Nombre inválido: sin / ni caracteres de control."
+            operationError = "Nombre inválido: sin / ni caracteres de control."
             return
         }
         guard name != entry.name else { return }
@@ -95,9 +98,14 @@ final class DirectoryPaneModel: ObservableObject {
     /// Las carpetas se borran con todo su contenido (la vista ya pidió confirmación).
     func delete(_ targets: [FileEntry]) async {
         guard let fileSystem else { return }
-        let protected = targets.filter { $0.path == home || FilePaths.normalized($0.path) == "/" }
+        // Ni /, ni el home, ni una carpeta que lo contenga (p. ej. /Users).
+        let homePath = FilePaths.normalized(home)
+        let protected = targets.filter {
+            let path = FilePaths.normalized($0.path)
+            return path == "/" || path == homePath || homePath.hasPrefix(path + "/")
+        }
         guard protected.isEmpty else {
-            error = "TermHub no borra la carpeta home ni /."
+            operationError = "TermHub no borra /, tu carpeta home ni las que la contienen."
             return
         }
         await perform {
@@ -119,9 +127,9 @@ final class DirectoryPaneModel: ObservableObject {
     private func perform(_ operation: @escaping () async throws -> Void) async {
         do {
             try await operation()
-            error = nil
+            operationError = nil
         } catch {
-            fail(error)
+            operationError = (error as? FileSystemError)?.message ?? error.localizedDescription
         }
         refresh()
     }

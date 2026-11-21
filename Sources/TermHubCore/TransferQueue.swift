@@ -152,7 +152,10 @@ public final class TransferQueue {
         do {
             var replace = false
             if try await operations.exists(job, job.destination) {
-                switch await decide(job) {
+                try Task.checkCancellation()
+                let choice = await decide(job)
+                try Task.checkCancellation()
+                switch choice {
                 case .skip:
                     update(id) { $0.state = .skipped }
                     return

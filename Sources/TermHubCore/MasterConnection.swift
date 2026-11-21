@@ -33,6 +33,8 @@ public final class MasterConnection: @unchecked Sendable {
     }
 
     public var state: State { lock.withLock { stateValue } }
+    /// Cada cambio de estado (desde cualquier hilo), p. ej. el maestro se cayó.
+    public var onStateChange: (@Sendable (State) -> Void)?
 
     /// argv del maestro. `passwordAuth`: el askpass de TermHub responde con la contraseña
     /// guardada (sin UI); si no, `BatchMode` para no quedar esperando un prompt sin terminal.
@@ -78,12 +80,14 @@ public final class MasterConnection: @unchecked Sendable {
             buffer.append(TunnelSupervisor.drain(errors.fileHandleForReading.fileDescriptor))
             self?.exited(finished)
         }
+        // Antes de `run`: si ssh muere enseguida, `exited` lo reconoce como el actual.
+        lock.withLock { self.process = process }
         do {
             try process.run()
         } catch {
+            lock.withLock { if self.process === process { self.process = nil } }
             return finish(.failed("No se pudo lanzar ssh: \(error.localizedDescription)"))
         }
-        lock.withLock { self.process = process }
 
         let deadline = Date().addingTimeInterval(Self.readyTimeout)
         while Date() < deadline {
@@ -111,6 +115,7 @@ public final class MasterConnection: @unchecked Sendable {
             stateValue = .closed
             return current
         }
+        onStateChange?(.closed)
         if FileManager.default.fileExists(atPath: controlPath) {
             let exit = Process()
             exit.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -151,13 +156,16 @@ public final class MasterConnection: @unchecked Sendable {
 
     private func set(_ new: State) {
         lock.withLock { stateValue = new }
+        onStateChange?(new)
     }
 
     @discardableResult
     private func finish(_ new: State, ifConnecting: Bool = false) -> State {
-        lock.withLock {
+        let result: State = lock.withLock {
             if !ifConnecting || stateValue == .connecting { stateValue = new }
             return stateValue
         }
+        onStateChange?(result)
+        return result
     }
 }

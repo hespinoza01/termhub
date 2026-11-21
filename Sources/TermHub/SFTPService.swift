@@ -20,6 +20,10 @@ final class SFTPService: ObservableObject {
     var passwordHost: (String) -> ManagedHost? = { _ in nil }
 
     private var connections: [String: MasterConnection] = [:]
+    /// Apertura en curso por host: las llamadas concurrentes esperan la misma.
+    private var opening: [String: Task<MasterConnection.State, Never>] = [:]
+    /// Host del panel remoto: no se cierra por inactividad mientras está a la vista.
+    var activeHost: String?
     private var lastUse: [String: Date] = [:]
     /// Host remoto de cada trabajo.
     private var jobHosts: [UUID: String] = [:]
@@ -60,20 +64,36 @@ final class SFTPService: ObservableObject {
         let connection = try connection(for: alias)
         lastUse[alias] = Date()
         if connection.state != .ready {
-            states[alias] = .connecting
-            let state = await connection.open(passwordAuth: passwordHost(alias) != nil)
+            let task: Task<MasterConnection.State, Never>
+            if let pending = opening[alias] {
+                task = pending
+            } else {
+                let passwordAuth = passwordHost(alias) != nil
+                task = Task { await connection.open(passwordAuth: passwordAuth) }
+                opening[alias] = task
+                states[alias] = .connecting
+            }
+            let state = await task.value
+            opening[alias] = nil
             states[alias] = state
-            if case .failed(let reason) = state { throw FileSystemError.failed(reason) }
+            switch state {
+            case .ready: break
+            case .failed(let reason): throw FileSystemError.failed(reason)
+            case .closed, .connecting: throw FileSystemError.unavailable
+            }
         }
         return RemoteFileSystem(alias: alias, controlPath: connection.controlPath, cacheDirectory: Self.cache)
     }
 
     func disconnect(_ alias: String) {
         connections.removeValue(forKey: alias)?.close()
+        opening[alias] = nil
         states[alias] = .closed
     }
 
     func closeAll() {
+        // Una pregunta abierta dejaría la cola esperando para siempre.
+        resolveConflict(ConflictDecision(choice: .skip, applyToAll: true))
         queue.cancelAll()
         for connection in connections.values { connection.close() }
         connections.removeAll()
@@ -85,11 +105,19 @@ final class SFTPService: ObservableObject {
     // MARK: Transferencias
 
     func upload(_ entries: [FileEntry], to directory: String, on alias: String) {
-        enqueue(entries.map {
+        let jobs = entries.map {
             TransferJob(direction: .upload, source: $0.path, destinationDirectory: directory, destinationName: $0.name,
-                        isDirectory: $0.kind == .directory,
-                        total: $0.kind == .directory ? FileTransfer.localSize(of: URL(fileURLWithPath: $0.path)) : $0.size)
-        }, alias: alias)
+                        isDirectory: $0.kind == .directory, total: $0.kind == .directory ? nil : $0.size)
+        }
+        enqueue(jobs, alias: alias)
+        // Tamaño de carpetas locales fuera del hilo principal (puede recorrer miles de archivos).
+        for job in jobs where job.isDirectory {
+            let source = URL(fileURLWithPath: job.source)
+            Task {
+                let size = await Task.detached { FileTransfer.localSize(of: source) }.value
+                queue.setTotal(size, for: job.id)
+            }
+        }
     }
 
     func download(_ entries: [FileEntry], from alias: String, to directory: String) {
@@ -158,6 +186,13 @@ final class SFTPService: ObservableObject {
             throw FileSystemError.failed("No se pudo preparar la conexión con \(alias).")
         }
         let connection = MasterConnection(alias: alias, controlPath: path, environment: environment(for: passwordHost(alias)))
+        // Una caída del maestro llega a la UI (deja de decir "Conectado").
+        connection.onStateChange = { [weak self] state in
+            Task { @MainActor in
+                guard let self, self.connections[alias] === connection, self.opening[alias] == nil else { return }
+                self.states[alias] = state
+            }
+        }
         connections[alias] = connection
         return connection
     }
@@ -165,7 +200,8 @@ final class SFTPService: ObservableObject {
     /// Conexiones sin uso por 10 minutos y sin transferencias en curso.
     private func closeIdle() {
         let busy = Set(jobs.filter { !$0.state.isFinished }.compactMap { jobHosts[$0.id] })
-        for (alias, date) in lastUse where Date().timeIntervalSince(date) > Self.idleLimit && !busy.contains(alias) {
+        for (alias, date) in lastUse where Date().timeIntervalSince(date) > Self.idleLimit && !busy.contains(alias)
+            && alias != activeHost {
             disconnect(alias)
             lastUse[alias] = nil
         }
