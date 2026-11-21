@@ -50,12 +50,14 @@ final class TunnelService: ObservableObject {
         }
         let supervisor = TunnelSupervisor(forward: forward, arguments: arguments, environment: environment(for: managed))
         // `weak supervisor`: el closure vive dentro del supervisor (sin ciclo).
-        supervisor.onChange = { [weak self, weak supervisor] state in
+        supervisor.onChange = { [weak self, weak supervisor] _ in
             DispatchQueue.main.async {
                 guard let supervisor else { return }
                 // Un supervisor reemplazado (túnel editado) no pisa al nuevo.
                 guard let self, self.supervisors[id] === supervisor else { return }
-                self.states[id] = state
+                // El estado actual, no el del aviso: dos avisos de hilos distintos pueden
+                // llegar en desorden.
+                self.states[id] = supervisor.currentState
             }
         }
         supervisors[id]?.stop()
@@ -85,6 +87,9 @@ final class TunnelService: ObservableObject {
         if wasActive {
             stop(forward.id)
             start(forward.id)
+        } else {
+            // Un error de la configuración anterior ya no aplica.
+            states.removeValue(forKey: forward.id)
         }
         return nil
     }

@@ -116,6 +116,8 @@ extension PortForward {
         var options = [
             "ExitOnForwardFailure=yes",
             "ServerAliveInterval=15", "ServerAliveCountMax=3",
+            // Un host que no responde no deja el túnel "Conectando…" ~75 s.
+            "ConnectTimeout=15",
             // Proceso propio: ni usa ni deja una sesión maestra de las pestañas.
             "ControlMaster=no", "ControlPath=none",
             "SendEnv=-TERMHUB_*",

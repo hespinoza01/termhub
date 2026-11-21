@@ -158,7 +158,7 @@ private struct TunnelCard: View {
                 }
             }
             Spacer(minLength: 0)
-            Toggle("", isOn: Binding(get: { state.isActive }, set: toggle))
+            Toggle(PortForwardingView.title(forward), isOn: Binding(get: { state.isActive }, set: toggle))
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .disabled(!hostKnown && !state.isActive)

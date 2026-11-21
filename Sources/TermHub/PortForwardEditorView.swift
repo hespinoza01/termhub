@@ -32,6 +32,7 @@ struct PortForwardEditorView: View {
     @State private var targetPort = ""
     @State private var autoStart = false
     @State private var error: String?
+    @State private var confirmingExposure = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -85,13 +86,20 @@ struct PortForwardEditorView: View {
             HStack {
                 Spacer()
                 Button("Cancelar", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Guardar", action: submit).keyboardShortcut(.defaultAction)
+                Button("Guardar") { exposed ? (confirmingExposure = true) : submit() }.keyboardShortcut(.defaultAction)
                     .disabled(hostAlias.isEmpty || listenPort.isEmpty || (kind != .dynamic && targetPort.isEmpty))
             }
         }
         .padding(20)
         .frame(width: 500)
         .onAppear(perform: load)
+        .confirmationDialog("¿Abrir el túnel a tu red?", isPresented: $confirmingExposure) {
+            Button("Guardar de todos modos", role: .destructive, action: submit)
+        } message: {
+            Text(kind == .dynamic
+                 ? "Cualquier equipo de tu red podrá navegar a través de tu servidor sin contraseña."
+                 : "Cualquier equipo de tu red podrá conectarse a este puerto.")
+        }
     }
 
     private var title: String {
