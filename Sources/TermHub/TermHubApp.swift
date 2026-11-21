@@ -85,6 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Cierra el socket del agente para que `~/.termhub/agent.sock` no quede huérfano.
     func applicationWillTerminate(_ notification: Notification) {
+        // Los túneles no sobreviven a la app.
+        store?.tunnels.stopAll()
         store?.agent.stop()
     }
 

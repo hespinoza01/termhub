@@ -134,6 +134,9 @@ final class SessionStore: ObservableObject {
         .appendingPathComponent("Library/Caches/TermHub/s")
 
     private let catalog: HostCatalog
+    /// Túneles de Port Forwarding.
+    let tunnels: TunnelService
+    private var didStartTunnels = false
     private var reloadGeneration = 0
     private var didOpenStartupTerminal = false
 
@@ -144,6 +147,9 @@ final class SessionStore: ObservableObject {
             openDatabase: { try TermHubDatabase.open(at: support.appendingPathComponent("termhub.sqlite")) },
             libraryURL: support.appendingPathComponent("library.json"),
             sshDirectory: sshDirectory)
+        tunnels = TunnelService(catalog: catalog)
+        tunnels.knownAliases = { [unowned self] in Set(hosts.map(\.alias)) }
+        tunnels.passwordHost = { [unowned self] alias in managedHosts.first { $0.alias == alias && $0.passwordAuth } }
         sync()
         reloadHosts()
         agent.start()
@@ -175,6 +181,11 @@ final class SessionStore: ObservableObject {
             guard generation == reloadGeneration else { return }
             configAliases = Set(parsed.map(\.alias))
             hosts = catalog.visibleHosts(adding: parsed)
+            // Los túneles automáticos esperan a la primera lista de hosts (para saber si existen).
+            if !didStartTunnels {
+                didStartTunnels = true
+                tunnels.startAutomatic()
+            }
         }
     }
 
@@ -435,12 +446,16 @@ final class SessionStore: ObservableObject {
             alert.addButton(withTitle: "Cancelar")
             return alert.runModal() == .alertFirstButtonReturn
         }
-        guard sessions.count > 1 || sessions.contains(where: { !$0.isLocal }) else { return true }
+        let activeTunnels = tunnels.activeCount
+        guard sessions.count > 1 || sessions.contains(where: { !$0.isLocal }) || activeTunnels > 0 else { return true }
         let alert = NSAlert()
         alert.messageText = "¿Salir de TermHub?"
-        alert.informativeText = sessions.count == 1
-            ? "Hay 1 sesión abierta; se cerrará."
-            : "Hay \(sessions.count) sesiones abiertas; se cerrarán."
+        var parts: [String] = []
+        if sessions.count > 1 || sessions.contains(where: { !$0.isLocal }) {
+            parts.append(sessions.count == 1 ? "1 sesión abierta" : "\(sessions.count) sesiones abiertas")
+        }
+        if activeTunnels > 0 { parts.append(activeTunnels == 1 ? "1 túnel activo" : "\(activeTunnels) túneles activos") }
+        alert.informativeText = "Hay " + parts.joined(separator: " y ") + "; se cerrarán."
         alert.addButton(withTitle: "Salir")
         alert.addButton(withTitle: "Cancelar")
         return alert.runModal() == .alertFirstButtonReturn

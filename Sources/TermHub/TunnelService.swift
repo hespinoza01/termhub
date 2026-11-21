@@ -1,0 +1,127 @@
+import Foundation
+import TermHubCore
+
+/// Túneles de la sección Port Forwarding: los guarda en la BD (vía `HostCatalog`) y
+/// tiene un `TunnelSupervisor` por túnel activo. Todos se cierran al salir de la app.
+@MainActor
+final class TunnelService: ObservableObject {
+    @Published private(set) var forwards: [PortForward] = []
+    @Published private(set) var states: [UUID: TunnelSupervisor.State] = [:]
+
+    private let catalog: HostCatalog
+    private var supervisors: [UUID: TunnelSupervisor] = [:]
+    /// Alias que existen hoy (TermHub + ~/.ssh/config).
+    var knownAliases: () -> Set<String> = { [] }
+    /// Host de TermHub con contraseña guardada: el túnel la toma del Keychain vía askpass.
+    var passwordHost: (String) -> ManagedHost? = { _ in nil }
+
+    init(catalog: HostCatalog) {
+        self.catalog = catalog
+        forwards = catalog.portForwards()
+    }
+
+    func state(of id: UUID) -> TunnelSupervisor.State { states[id] ?? .stopped }
+
+    var activeCount: Int { states.values.filter(\.isActive).count }
+
+    func isHostKnown(_ forward: PortForward) -> Bool { knownAliases().contains(forward.hostAlias) }
+
+    // MARK: Ciclo de vida
+
+    /// Al abrir la app: los marcados "Iniciar al abrir TermHub" cuyo host existe.
+    func startAutomatic() {
+        Self.killOrphans()
+        for forward in forwards where forward.autoStart && isHostKnown(forward) { start(forward.id) }
+    }
+
+    func start(_ id: UUID) {
+        guard let forward = forwards.first(where: { $0.id == id }), !state(of: id).isActive else { return }
+        guard isHostKnown(forward) else {
+            states[id] = .failed("El host \(forward.hostAlias) no existe en TermHub ni en ~/.ssh/config.")
+            return
+        }
+        let managed = passwordHost(forward.hostAlias)
+        let arguments: [String]
+        do {
+            arguments = try forward.sshArguments(passwordAuth: managed != nil)
+        } catch {
+            states[id] = .failed("Configuración inválida del túnel: \(error).")
+            return
+        }
+        let supervisor = TunnelSupervisor(forward: forward, arguments: arguments, environment: environment(for: managed))
+        // `weak supervisor`: el closure vive dentro del supervisor (sin ciclo).
+        supervisor.onChange = { [weak self, weak supervisor] state in
+            DispatchQueue.main.async {
+                guard let supervisor else { return }
+                // Un supervisor reemplazado (túnel editado) no pisa al nuevo.
+                guard let self, self.supervisors[id] === supervisor else { return }
+                self.states[id] = state
+            }
+        }
+        supervisors[id]?.stop()
+        supervisors[id] = supervisor
+        states[id] = .starting
+        supervisor.start()
+    }
+
+    func stop(_ id: UUID) {
+        supervisors.removeValue(forKey: id)?.stop()
+        states[id] = .stopped
+    }
+
+    func stopAll() {
+        for supervisor in supervisors.values { supervisor.stop() }
+        supervisors.removeAll()
+        states.removeAll()
+    }
+
+    // MARK: Edición
+
+    /// Guarda; si el túnel estaba activo, lo reinicia con los datos nuevos.
+    func save(_ forward: PortForward) -> String? {
+        let wasActive = state(of: forward.id).isActive
+        if let message = catalog.savePortForward(forward) { return message }
+        forwards = catalog.portForwards()
+        if wasActive {
+            stop(forward.id)
+            start(forward.id)
+        }
+        return nil
+    }
+
+    func delete(_ id: UUID) -> String? {
+        stop(id)
+        if let message = catalog.deletePortForward(id) { return message }
+        forwards = catalog.portForwards()
+        states.removeValue(forKey: id)
+        return nil
+    }
+
+    // MARK: Privado
+
+    /// Hosts con contraseña: askpass de TermHub sin diálogos (el túnel no tiene terminal),
+    /// que solo responde con la contraseña guardada.
+    private func environment(for managed: ManagedHost?) -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        guard let managed, let executable = Bundle.main.executableURL?.path else { return environment }
+        environment["SSH_ASKPASS"] = executable
+        environment["SSH_ASKPASS_REQUIRE"] = "force"
+        environment[Askpass.hostVariable] = managed.alias
+        environment[Askpass.hostNameVariable] = managed.hostName
+        if let user = managed.user { environment[Askpass.userVariable] = user }
+        environment[ConnectionTest.noUIVariable] = "1"
+        return environment
+    }
+
+    /// Túneles de una sesión anterior de la app que se cerró sin detenerlos: quedan
+    /// colgados de launchd (ppid 1) y llevan la marca `Tag=termhub-tunnel-…` en su argv.
+    private static func killOrphans() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        process.arguments = ["-P", "1", "-U", String(getuid()), "-f", "Tag=\(PortForward.tagPrefix)"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+}
