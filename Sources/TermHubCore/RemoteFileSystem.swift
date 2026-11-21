@@ -247,31 +247,41 @@ public struct RemoteFileSystem: FileSystem {
     /// Ejecuta `script` con `/bin/sh` en el servidor (cualquiera sea el shell de login)
     /// y devuelve stdout. Se corta a los 60 s.
     private func run(_ script: String, path: String? = nil, input: Data = Data()) async throws -> Data {
-        guard FileManager.default.fileExists(atPath: controlPath) else { throw FileSystemError.unavailable }
-        // Los scripts son de varias líneas a propósito; lo que no puede traer controles es la ruta.
-        guard path.map(Self.isCommandSafe) ?? true, Self.isCommandSafe(alias), Self.isCommandSafe(controlPath) else {
-            throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la abre por seguridad.")
-        }
-        let arguments = ["-o", "ControlMaster=no", "-o", "ControlPath=\(controlPath)", "-o", "BatchMode=yes",
-                         "-T", "--", alias, Self.remoteCommand(script)]
+        let arguments = try sshArguments(script, paths: path.map { [$0] } ?? [])
         let result = try await Self.execute("/usr/bin/ssh", arguments: arguments, input: input)
         let stderr = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        switch result.status {
-        case 0:
-            guard let marker = result.stdout.range(of: Self.outputMarker) else {
-                throw FileSystemError.failed("El servidor no devolvió una respuesta válida.")
-            }
-            return result.stdout[marker.upperBound...]
-        case Exit.notFound: throw FileSystemError.notFound(path ?? "")
-        case Exit.notADirectory: throw FileSystemError.notADirectory(path ?? "")
-        case Exit.isDirectory: throw FileSystemError.failed("\(path ?? "") es una carpeta.")
-        case Exit.tooLarge: throw FileSystemError.tooLarge(Int64(stderr) ?? 0)
-        case Exit.incomplete: throw FileSystemError.failed("El archivo no llegó completo al servidor; el original quedó intacto.")
-        case Exit.exists: throw FileSystemError.alreadyExists(path ?? "")
-        case Exit.notEmpty: throw FileSystemError.failed("\(path ?? "") no está vacía.")
+        guard result.status == 0 else { throw Self.error(status: result.status, stderr: stderr, path: path) }
+        guard let marker = result.stdout.range(of: Self.outputMarker) else {
+            throw FileSystemError.failed("El servidor no devolvió una respuesta válida.")
+        }
+        return result.stdout[marker.upperBound...]
+    }
+
+    /// argv de `ssh` para correr `script` por el ControlMaster. Falla si no hay conexión o
+    /// si alguna ruta trae caracteres de control.
+    func sshArguments(_ script: String, paths: [String]) throws -> [String] {
+        guard FileManager.default.fileExists(atPath: controlPath) else { throw FileSystemError.unavailable }
+        // Los scripts son de varias líneas a propósito; lo que no puede traer controles es la ruta.
+        guard paths.allSatisfy(Self.isCommandSafe), Self.isCommandSafe(alias), Self.isCommandSafe(controlPath) else {
+            throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la abre por seguridad.")
+        }
+        return ["-o", "ControlMaster=no", "-o", "ControlPath=\(controlPath)", "-o", "BatchMode=yes",
+                "-T", "--", alias, Self.remoteCommand(script)]
+    }
+
+    /// Error de un script según su código de salida.
+    static func error(status: Int32, stderr: String, path: String?) -> FileSystemError {
+        switch status {
+        case Exit.notFound: return .notFound(path ?? "")
+        case Exit.notADirectory: return .notADirectory(path ?? "")
+        case Exit.isDirectory: return .failed("\(path ?? "") es una carpeta.")
+        case Exit.tooLarge: return .tooLarge(Int64(stderr) ?? 0)
+        case Exit.incomplete: return .failed("El archivo no llegó completo al servidor; el original quedó intacto.")
+        case Exit.exists: return .alreadyExists(path ?? "")
+        case Exit.notEmpty: return .failed("\(path ?? "") no está vacía.")
         // 255: ssh no pudo usar el socket (la sesión se cerró).
-        case 255: throw FileSystemError.unavailable
-        default: throw FileSystemError.failed(stderr.isEmpty ? "El servidor respondió con código \(result.status)." : stderr)
+        case 255: return .unavailable
+        default: return .failed(stderr.isEmpty ? "El servidor respondió con código \(status)." : stderr)
         }
     }
 
