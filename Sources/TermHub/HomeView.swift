@@ -16,6 +16,8 @@ struct HomeView: View {
                     KnownHostsView()
                 case .keychain:
                     KeychainView()
+                case .portForwarding:
+                    PortForwardingView(tunnels: store.tunnels)
                 default:
                     PlaceholderSection(section: store.section)
                 }
