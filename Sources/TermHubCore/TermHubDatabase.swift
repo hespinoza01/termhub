@@ -121,6 +121,30 @@ public final class TermHubDatabase: Sendable {
                 ALTER TABLE host ADD COLUMN use_termhub_agent INTEGER NOT NULL DEFAULT 0 CHECK (use_termhub_agent IN (0, 1));
                 """)
         }
+        // Túneles (Port Forwarding). Solo una tabla nueva: las tablas v3 no cambian, y una
+        // BD v4 se revierte a v3 restaurando el respaldo (o ignorando la tabla).
+        // `host_alias` y no `host.id`: los hosts de ~/.ssh/config no tienen fila en `host`.
+        migrator.registerMigration("v4") { db in
+            try db.execute(sql: """
+                CREATE TABLE port_forward (
+                    id           TEXT PRIMARY KEY NOT NULL,
+                    name         TEXT NOT NULL DEFAULT '',
+                    host_alias   TEXT NOT NULL,
+                    kind         TEXT NOT NULL CHECK (kind IN ('local', 'remote', 'dynamic')),
+                    bind_address TEXT NOT NULL DEFAULT '127.0.0.1',
+                    listen_port  INTEGER NOT NULL CHECK (listen_port BETWEEN 1 AND 65535),
+                    target_host  TEXT,
+                    target_port  INTEGER CHECK (target_port BETWEEN 1 AND 65535),
+                    auto_start   INTEGER NOT NULL DEFAULT 0 CHECK (auto_start IN (0, 1)),
+                    created_at   TEXT NOT NULL,
+                    updated_at   TEXT NOT NULL,
+                    deleted_at   TEXT,
+                    CHECK ((kind = 'dynamic') = (target_host IS NULL AND target_port IS NULL)),
+                    CHECK (kind = 'dynamic' OR (target_host IS NOT NULL AND target_port IS NOT NULL))
+                );
+                CREATE INDEX port_forward_host ON port_forward(host_alias) WHERE deleted_at IS NULL;
+                """)
+        }
         return migrator
     }
 
@@ -210,6 +234,9 @@ public final class TermHubDatabase: Sendable {
         }
         if let originalAlias, originalAlias != host.alias {
             try renameHostMetadata(db, from: originalAlias, to: host.alias, now: now)
+            try db.execute(sql: """
+                UPDATE port_forward SET host_alias = ?, updated_at = ? WHERE host_alias = ? AND deleted_at IS NULL
+                """, arguments: [host.alias, timestamp(now), originalAlias])
         }
     }
 
@@ -236,6 +263,57 @@ public final class TermHubDatabase: Sendable {
         try db.execute(sql: "DELETE FROM host_metadata WHERE alias = ?", arguments: [newAlias])
         try db.execute(sql: "UPDATE host_metadata SET alias = ?, updated_at = ? WHERE alias = ?",
                        arguments: [newAlias, timestamp(now), oldAlias])
+    }
+
+    // MARK: - Túneles
+
+    /// Túneles vivos, en orden de creación. Una fila con valores que ya no valida
+    /// (editada a mano) se omite en vez de romper la lista.
+    public func portForwards() throws -> [PortForward] {
+        try writer.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT id, name, host_alias, kind, bind_address, listen_port, target_host, target_port, auto_start
+                FROM port_forward WHERE deleted_at IS NULL ORDER BY created_at, rowid
+                """).compactMap { row -> PortForward? in
+                guard let id = UUID(uuidString: row["id"]), let kind = PortForward.Kind(rawValue: row["kind"]) else {
+                    return nil
+                }
+                let forward = PortForward(id: id, name: row["name"], hostAlias: row["host_alias"], kind: kind,
+                                          bindAddress: row["bind_address"], listenPort: row["listen_port"],
+                                          targetHost: row["target_host"], targetPort: row["target_port"],
+                                          autoStart: row["auto_start"] == 1)
+                return (try? forward.validate()) == nil ? forward : nil
+            }
+        }
+    }
+
+    /// Crea o reemplaza el túnel con ese `id`.
+    public func upsertPortForward(_ forward: PortForward, now: Date = Date()) throws {
+        try forward.validate()
+        try writer.write { db in
+            let stamp = Self.timestamp(now)
+            try db.execute(sql: """
+                INSERT INTO port_forward (id, name, host_alias, kind, bind_address, listen_port, target_host,
+                                          target_port, auto_start, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET name = excluded.name, host_alias = excluded.host_alias,
+                    kind = excluded.kind, bind_address = excluded.bind_address, listen_port = excluded.listen_port,
+                    target_host = excluded.target_host, target_port = excluded.target_port,
+                    auto_start = excluded.auto_start, updated_at = excluded.updated_at, deleted_at = NULL
+                """, arguments: [forward.id.uuidString.lowercased(), forward.name, forward.hostAlias, forward.kind.rawValue,
+                                 forward.bindAddress, forward.listenPort, forward.targetHost, forward.targetPort,
+                                 forward.autoStart ? 1 : 0, stamp, stamp])
+        }
+    }
+
+    /// Borrado lógico, como los hosts.
+    public func deletePortForward(_ id: UUID, now: Date = Date()) throws {
+        try writer.write { db in
+            let stamp = Self.timestamp(now)
+            try db.execute(sql: """
+                UPDATE port_forward SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL
+                """, arguments: [stamp, stamp, id.uuidString.lowercased()])
+        }
     }
 
     // MARK: - Grupos y metadatos
