@@ -62,6 +62,26 @@ CREATE TABLE host_metadata (
     updated_at TEXT NOT NULL
 );
 
+-- v4: túneles (Port Forwarding). Por alias, como host_metadata: cubre hosts de ~/.ssh/config.
+-- kind: local (-L), remote (-R), dynamic (-D, SOCKS; sin destino).
+CREATE TABLE port_forward (
+    id           TEXT PRIMARY KEY NOT NULL,
+    name         TEXT NOT NULL DEFAULT '',
+    host_alias   TEXT NOT NULL,
+    kind         TEXT NOT NULL CHECK (kind IN ('local', 'remote', 'dynamic')),
+    bind_address TEXT NOT NULL DEFAULT '127.0.0.1',  -- dónde escucha (este Mac o, en remote, el servidor)
+    listen_port  INTEGER NOT NULL CHECK (listen_port BETWEEN 1 AND 65535),
+    target_host  TEXT,                                -- NULL solo en dynamic
+    target_port  INTEGER CHECK (target_port BETWEEN 1 AND 65535),
+    auto_start   INTEGER NOT NULL DEFAULT 0 CHECK (auto_start IN (0, 1)),
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    deleted_at   TEXT,
+    CHECK ((kind = 'dynamic') = (target_host IS NULL AND target_port IS NULL)),
+    CHECK (kind = 'dynamic' OR (target_host IS NOT NULL AND target_port IS NOT NULL))
+);
+CREATE INDEX port_forward_host ON port_forward(host_alias) WHERE deleted_at IS NULL;
+
 -- Clave/valor interno (p. ej. `legacy_import` = fecha de la migración desde library.json).
 CREATE TABLE app_meta (
     key   TEXT PRIMARY KEY NOT NULL,
@@ -79,6 +99,7 @@ Las migraciones las aplica GRDB y quedan registradas en su tabla `grdb_migration
 | `v1` | Tablas iniciales. |
 | `v2` | `host.identity_file`, `host.identities_only` y `host.password_auth` (solo `ADD COLUMN` con default). |
 | `v3` | `host.use_termhub_agent` (solo `ADD COLUMN` con default). |
+| `v4` | Tabla `port_forward` (túneles). Solo agrega una tabla; un build anterior la ignora. |
 
 Otro cliente puede leer esa tabla para saber la versión del esquema; no debe modificarla.
 
@@ -101,3 +122,10 @@ columnas agregadas tienen default, pero al exportar `termhub.conf` omite lo que 
   la fila solo dice que existe.
 - `identity_file` termina sin comillas en `ssh_config`: validar igual que
   `ManagedHost.isSafeIdentityFile` (ASCII, letras, números y `/._-~@+`, sin `%`).
+- `port_forward`: validar como `PortForward.validate()`. `host_alias` como un alias;
+  `bind_address` y `target_host` con letras, números y `.-:` (o `*` en `bind_address`), sin
+  empezar con `-`, porque terminan en un argumento `-L/-R/-D` de ssh; `name` sin caracteres de
+  control y de 64 caracteres como máximo.
+- Al cambiar el alias de un host, mover también sus túneles (`port_forward.host_alias`)
+  en la misma transacción. Borrar un host no borra sus túneles: quedan como "host no
+  encontrado" hasta que se reasignen o se borren.

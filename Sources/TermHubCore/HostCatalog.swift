@@ -137,6 +137,42 @@ public final class HostCatalog {
         return write { try $0.setMetadata(metadata, for: alias) }
     }
 
+    // MARK: - Túneles
+
+    /// Túneles guardados; vacío si la BD no está disponible.
+    public func portForwards() -> [PortForward] {
+        guard let database else { return [] }
+        do {
+            return try database.portForwards()
+        } catch {
+            warnings.append("No se pudieron leer los túneles: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    public func savePortForward(_ forward: PortForward) -> String? {
+        do {
+            try forward.validate()
+        } catch let invalid as PortForward.Invalid {
+            return switch invalid {
+            case .name: "Nombre inválido: hasta 64 caracteres y sin saltos de línea."
+            case .hostAlias: "Elige un host válido."
+            case .bindAddress: "Dirección de escucha inválida: usa una IP, un nombre o * (sin espacios)."
+            case .listenPort: "Puerto de escucha inválido (1-65535)."
+            case .targetHost: "Destino inválido: usa una IP o un nombre (sin espacios ni - al inicio)."
+            case .targetPort: "Puerto de destino inválido (1-65535)."
+            case .target: forward.kind == .dynamic ? "Un proxy SOCKS no lleva destino." : "Indica el destino y su puerto."
+            }
+        } catch {
+            return error.localizedDescription
+        }
+        return write { try $0.upsertPortForward(forward) }
+    }
+
+    public func deletePortForward(_ id: UUID) -> String? {
+        write { try $0.deletePortForward(id) }
+    }
+
     // MARK: - Persistencia
 
     /// Ejecuta una escritura y recarga el estado desde la BD.
