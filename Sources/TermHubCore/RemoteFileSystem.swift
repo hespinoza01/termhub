@@ -218,7 +218,8 @@ public struct RemoteFileSystem: FileSystem {
     /// solo si está vacía.
     static func deleteScript(_ path: String, recursive: Bool) -> String {
         let p = quoted(path)
-        let directory = recursive ? "rm -rf -- \(p)" : "rmdir -- \(p) 2>/dev/null || exit \(Exit.notEmpty)"
+        let directory = recursive ? "rm -rf -- \(p)"
+            : "{ [ -z \"$(ls -A -- \(p) 2>/dev/null)\" ] || exit \(Exit.notEmpty); }; rmdir -- \(p)"
         return """
             [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
             if [ -d \(p) ] && [ ! -L \(p) ]; then \(directory); else rm -f -- \(p); fi
