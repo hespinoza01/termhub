@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import GhosttyTerminal
 import TermHubCore
@@ -12,10 +13,23 @@ final class TerminalSession: Identifiable {
     let isLocal: Bool
     let explorer: FileExplorerModel
     private let clipboardGuard: ClipboardGuard
+    private var closeRequest: AnyCancellable?
+    /// Token del envoltorio de ssh (`SSHHost.pausingOnConnectionFailure`) para pedir el cierre.
+    let closeToken: String
+
+    /// Llama `action` cuando el envoltorio avisa que ssh terminó bien (`exit`).
+    func onWrappedCommandExit(_ action: @escaping () -> Void) {
+        let token = closeToken
+        closeRequest = terminal.$lastDesktopNotificationBody.combineLatest(terminal.$lastDesktopNotificationTitle)
+            .first { body, title in title == SSHHost.closeNotificationTitle && body == token }
+            .sink { _ in action() }
+    }
 
     /// `fileSystem`: el del explorador; local si `command` es nil.
-    init(title: String, command: String?, fileSystem: (any FileSystem)?, controller: TerminalController) {
+    init(title: String, command: String?, fileSystem: (any FileSystem)?, envVars: [String: String] = [:],
+         controller: TerminalController, closeToken: String) {
         self.title = title
+        self.closeToken = closeToken
         isLocal = command == nil
         terminal = TerminalViewState(controller: controller)
         clipboardGuard = ClipboardGuard(tabTitle: title)
@@ -25,9 +39,11 @@ final class TerminalSession: Identifiable {
             backend: .exec,
             // Sin comando, Ghostty lanza el shell por defecto del usuario.
             workingDirectory: command == nil ? FileManager.default.homeDirectoryForCurrentUser.path : nil,
+            envVars: envVars,
             command: command,
-            // Si ssh falla, la pestaña queda abierta mostrando el error.
-            waitAfterCommand: true
+            // `exit` cierra la pestaña; los errores de ssh los deja a la vista
+            // `SSHHost.pausingOnConnectionFailure`.
+            waitAfterCommand: false
         )
     }
 }
@@ -76,6 +92,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
 @MainActor
 final class SessionStore: ObservableObject {
     @Published private(set) var hosts: [SSHHost] = []
+    /// Alias definidos en `~/.ssh/config` (sin contar `termhub.conf`, que genera la app).
+    @Published private(set) var configAliases: Set<String> = []
     /// Hosts de la BD (exportados a `~/.ssh/termhub.conf`): los únicos que la app puede editar o borrar.
     @Published private(set) var managedHosts: [ManagedHost] = []
     @Published private(set) var library = Library()
@@ -88,10 +106,9 @@ final class SessionStore: ObservableObject {
     /// Se incrementa para pedir foco en la barra de búsqueda (Cmd+T / botón +).
     @Published private(set) var searchFocusRequest = 0
     @Published var lastError: String?
-    /// Panel de archivos a la izquierda de cada terminal (Cmd+B).
-    @Published var isExplorerVisible = UserDefaults.standard.object(forKey: "explorerVisible") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(isExplorerVisible, forKey: "explorerVisible") }
-    }
+    /// Panel de archivos a la izquierda de cada terminal (Cmd+B). Oculto al abrir la app:
+    /// solo aparece cuando se pide.
+    @Published var isExplorerVisible = false
 
     /// Una sola instancia de libghostty para todas las pestañas.
     private let controller = TerminalController(
@@ -129,6 +146,7 @@ final class SessionStore: ObservableObject {
             sshDirectory: sshDirectory)
         sync()
         reloadHosts()
+        agent.start()
     }
 
     /// Al abrir la ventana se empieza en una terminal local; Hosts queda en su pestaña fija.
@@ -147,11 +165,15 @@ final class SessionStore: ObservableObject {
         reloadGeneration += 1
         let generation = reloadGeneration
         Task {
+            // termhub.conf se salta: sus hosts ya vienen de la BD, y así `configAliases`
+            // refleja solo lo que el usuario escribió en su config.
             let parsed = await Task.detached {
-                SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"), sshDirectory: sshDirectory)
+                SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"), sshDirectory: sshDirectory,
+                                     skipping: [sshDirectory.appendingPathComponent(ManagedHostsFile.fileName)])
             }.value
             // Una recarga vieja que termina tarde no pisa a una más nueva.
             guard generation == reloadGeneration else { return }
+            configAliases = Set(parsed.map(\.alias))
             hosts = catalog.visibleHosts(adding: parsed)
         }
     }
@@ -175,19 +197,74 @@ final class SessionStore: ObservableObject {
     }
 
     /// Devuelve el error a mostrar en el editor; los avisos de exportación van a `lastError`.
-    func saveHost(_ host: ManagedHost, replacing originalAlias: String?, importing importedAlias: String? = nil) -> String? {
+    /// `password`: contraseña nueva para el Keychain (nil o vacía = conservar la guardada).
+    /// La contraseña sigue al alias si se renombra y se borra si el host deja de usarla.
+    func saveHost(_ host: ManagedHost, replacing originalAlias: String?, importing importedAlias: String? = nil,
+                  password: String? = nil) -> String? {
+        let previous = originalAlias.flatMap { alias in managedHosts.first { $0.alias == alias } }
+        let hadPassword = previous?.passwordAuth ?? false
+        // Un host nuevo no hereda una contraseña que haya quedado de otro con el mismo alias.
+        if host.passwordAuth, password?.isEmpty ?? true, !(hadPassword && keychain.hasPassword(for: previous!.alias)) {
+            return "Escribe la contraseña: no hay una guardada para este host."
+        }
         let message = catalog.saveHost(host, replacing: originalAlias, importing: importedAlias)
         sync()
-        if message == nil { reloadHosts() }
-        return message
+        guard message == nil else { return message }
+        reloadHosts()
+        // El host ya está en la BD: un fallo del Keychain se avisa aparte y el editor se
+        // cierra (seguir abierto lo dejaría apuntando al alias viejo).
+        do {
+            if let previous, hadPassword, previous.alias != host.alias {
+                try keychain.move(from: previous.alias, to: host.alias)
+            }
+            if host.passwordAuth {
+                if let password, !password.isEmpty { try keychain.save(password, for: host.alias) }
+            } else if hadPassword || previous == nil {
+                try keychain.delete(host.alias)
+            }
+        } catch {
+            lastError = "\(host.alias) se guardó, pero el Keychain falló (\(error)). Revisa la contraseña en Llavero."
+        }
+        return nil
     }
 
     func deleteHost(_ alias: String) {
         let message = catalog.deleteHost(alias)
         sync(message)
         guard message == nil else { return }
+        do { try keychain.delete(alias) } catch {
+            lastError = "\(alias) se borró, pero su contraseña sigue en el Keychain (\(error)). Bórrala en Acceso a Llaveros."
+        }
         if selectedHost == alias { selectedHost = nil }
         reloadHosts()
+    }
+
+    // MARK: - Llavero
+
+    /// Contraseñas de hosts en el Keychain; la BD solo dice cuáles la usan.
+    let keychain = KeychainStore()
+    /// Agente SSH propio (llaves en el Keychain); vive mientras la app está abierta.
+    let agent = AgentService()
+
+    /// Borra la contraseña guardada y el host vuelve a autenticarse como ssh decida.
+    func removePassword(for alias: String) {
+        guard var host = managedHosts.first(where: { $0.alias == alias }) else { return }
+        host.passwordAuth = false
+        if let message = saveHost(host, replacing: alias) { lastError = message }
+    }
+
+    /// Pestaña que corre un comando local (p. ej. `ssh-copy-id`, `ssh-keygen`), para
+    /// que el usuario responda sus prompts en la terminal.
+    func runInNewTab(title: String, command: String) {
+        start(title: title, command: SSHHost.pausingAlways(command))
+    }
+
+    /// `ssh-copy-id` de una llave pública a un host conocido. `force` (`-f`) omite la
+    /// prueba previa con la privada, que no existe en disco para llaves de agente.
+    func copyPublicKey(_ publicKey: URL, to alias: String, force: Bool = false) {
+        guard SSHHost(alias: alias).isSafeAlias else { return }
+        runInNewTab(title: "ssh-copy-id \(alias)",
+                    command: "/usr/bin/ssh-copy-id \(force ? "-f " : "")-i \(ShellEscape.escape(publicKey.path)) -- \(alias)")
     }
 
     // MARK: - Biblioteca
@@ -240,9 +317,24 @@ final class SessionStore: ObservableObject {
             let fileSystem = controlPath.map {
                 RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache)
             }
-            start(title: host.alias, command: command, fileSystem: fileSystem)
+            start(title: host.alias, command: SSHHost.pausingOnConnectionFailure(command), fileSystem: fileSystem,
+                  envVars: askpassEnvironment(for: host))
             if needsOS, let controlPath { detectOS(of: host.alias, through: controlPath) }
         }
+    }
+
+    /// Hosts con contraseña guardada: ssh le pregunta a este mismo binario en modo
+    /// askpass (`AskpassMode`), que la lee del Keychain. Solo la pestaña de ssh recibe
+    /// estas variables; las pestañas locales no.
+    private func askpassEnvironment(for host: SSHHost) -> [String: String] {
+        guard let managed = managedHosts.first(where: { $0.alias == host.alias }), managed.passwordAuth,
+              let executable = Bundle.main.executableURL?.path else { return [:] }
+        return [
+            "SSH_ASKPASS": executable,
+            "SSH_ASKPASS_REQUIRE": "force",
+            Askpass.hostVariable: managed.alias,
+            Askpass.hostNameVariable: managed.hostName,
+        ].merging(managed.user.map { [Askpass.userVariable: $0] } ?? [:]) { $1 }
     }
 
     /// Copias de archivos remotos para abrir con otras apps, y temporales de sftp.
@@ -280,7 +372,7 @@ final class SessionStore: ObservableObject {
         case let .alias(alias):
             if let host = hosts.first(where: { $0.alias == alias }) { open(host) }
         case let .target(target):
-            start(title: target.destination, command: target.sshCommand)
+            start(title: target.destination, command: SSHHost.pausingOnConnectionFailure(target.sshCommand))
         case nil:
             lastError = "Destino inválido. Usa un alias o usuario@host[:puerto]."
             return
@@ -288,12 +380,20 @@ final class SessionStore: ObservableObject {
         search = ""
     }
 
-    private func start(title: String, command: String?, fileSystem: (any FileSystem)? = nil) {
-        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem, controller: controller)
+    private func start(title: String, command: String?, fileSystem: (any FileSystem)? = nil,
+                       envVars: [String: String] = [:]) {
+        // El token llega al envoltorio por el entorno: no aparece en la línea de comando.
+        let token = UUID().uuidString
+        let session = TerminalSession(title: title, command: command, fileSystem: fileSystem,
+                                      envVars: command == nil ? envVars : envVars.merging([SSHHost.closeTokenVariable: token]) { $1 },
+                                      controller: controller, closeToken: token)
         // Ghostty pide cerrar la superficie (tecla tras "Process exited"): quitar la pestaña.
         let id = session.id
         session.terminal.onClose = { [weak self] _ in
             // Diferido: `close` puede abrir un alert modal y no debe correr dentro del callback de Ghostty.
+            DispatchQueue.main.async { self?.close(id) }
+        }
+        session.onWrappedCommandExit { [weak self] in
             DispatchQueue.main.async { self?.close(id) }
         }
         sessions.append(session)

@@ -21,10 +21,41 @@ public final class TermHubDatabase: Sendable {
         try Self.migrator.migrate(writer)
     }
 
-    /// Abre (o crea) la BD en disco, en modo WAL.
+    /// Abre (o crea) la BD en disco, en modo WAL. Si hay migraciones pendientes sobre
+    /// una BD con datos, antes guarda una copia (ver `backupBeforeMigrating`).
     public static func open(at url: URL) throws -> TermHubDatabase {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        return try TermHubDatabase(writer: DatabasePool(path: url.path, configuration: configuration))
+        let pool = try DatabasePool(path: url.path, configuration: configuration)
+        try backupBeforeMigrating(pool, at: url)
+        return try TermHubDatabase(writer: pool)
+    }
+
+    /// GRDB no tiene `down()`: volver atrás es restaurar esta copia. Se toma con la API
+    /// de backup de SQLite (consistente aunque haya WAL) como
+    /// `termhub.sqlite.<última versión aplicada>-<fecha>.bak`. Se escribe en un `.tmp`
+    /// creado 0600 y se renombra al final: un fallo a mitad no deja una copia truncada
+    /// que parezca buena, ni una legible por otros usuarios.
+    static func backupBeforeMigrating(_ pool: DatabasePool, at url: URL, now: Date = Date()) throws {
+        let applied = try pool.read { db in try migrator.appliedMigrations(db) }
+        guard let current = applied.last, try !pool.read({ db in try migrator.hasCompletedMigrations(db) }) else { return }
+        let stamp = now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false)
+            .dateSeparator(.omitted).timeSeparator(.omitted))
+        let backup = url.appendingPathExtension("\(current)-\(stamp).bak")
+        let temporary = backup.appendingPathExtension("tmp")
+        let fm = FileManager.default
+        try? fm.removeItem(at: temporary)
+        guard fm.createFile(atPath: temporary.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temporary.path])
+        }
+        do {
+            let destination = try DatabaseQueue(path: temporary.path)
+            try pool.backup(to: destination)
+            try destination.close()
+            try fm.moveItem(at: temporary, to: backup)
+        } catch {
+            try? fm.removeItem(at: temporary)
+            throw error
+        }
     }
 
     /// BD en memoria, para tests.
@@ -75,6 +106,21 @@ public final class TermHubDatabase: Sendable {
                 );
                 """)
         }
+        // Identidad por host. Solo agrega columnas con default: las filas v1 quedan igual
+        // de válidas, y una BD v2 se revierte a v1 restaurando el respaldo.
+        migrator.registerMigration("v2") { db in
+            try db.execute(sql: """
+                ALTER TABLE host ADD COLUMN identity_file TEXT;
+                ALTER TABLE host ADD COLUMN identities_only INTEGER NOT NULL DEFAULT 0 CHECK (identities_only IN (0, 1));
+                ALTER TABLE host ADD COLUMN password_auth INTEGER NOT NULL DEFAULT 0 CHECK (password_auth IN (0, 1));
+                """)
+        }
+        // Agente SSH propio de TermHub. Igual que v2: una columna con default.
+        migrator.registerMigration("v3") { db in
+            try db.execute(sql: """
+                ALTER TABLE host ADD COLUMN use_termhub_agent INTEGER NOT NULL DEFAULT 0 CHECK (use_termhub_agent IN (0, 1));
+                """)
+        }
         return migrator
     }
 
@@ -106,12 +152,15 @@ public final class TermHubDatabase: Sendable {
                     os: os.flatMap(HostOS.init(rawValue:)))
             }
             let hosts = try Row.fetchAll(db, sql: """
-                SELECT alias, host_name, user, port, use_bitwarden_agent
+                SELECT alias, host_name, user, port, use_bitwarden_agent, identity_file, identities_only, password_auth,
+                       use_termhub_agent
                 FROM host WHERE deleted_at IS NULL ORDER BY created_at, rowid
                 """).map { row in
                 ManagedHost(
                     alias: row["alias"], hostName: row["host_name"], user: row["user"],
-                    port: row["port"], useBitwardenAgent: row["use_bitwarden_agent"] == 1)
+                    port: row["port"], useBitwardenAgent: row["use_bitwarden_agent"] == 1,
+                    identityFile: row["identity_file"], identitiesOnly: row["identities_only"] == 1,
+                    passwordAuth: row["password_auth"] == 1, useTermHubAgent: row["use_termhub_agent"] == 1)
             }
             return (Library(groups: groups, hosts: metadata), hosts)
         }
@@ -140,17 +189,23 @@ public final class TermHubDatabase: Sendable {
         }
         let stamp = timestamp(now)
         let values: StatementArguments = [host.alias, host.hostName, host.user, host.port,
-                                          host.useBitwardenAgent ? 1 : 0, stamp]
+                                          host.useBitwardenAgent ? 1 : 0, host.identityFile,
+                                          host.identitiesOnly ? 1 : 0, host.passwordAuth ? 1 : 0,
+                                          host.useTermHubAgent ? 1 : 0, stamp]
         if let originalAlias {
             try db.execute(sql: """
-                UPDATE host SET alias = ?, host_name = ?, user = ?, port = ?, use_bitwarden_agent = ?, updated_at = ?
+                UPDATE host SET alias = ?, host_name = ?, user = ?, port = ?, use_bitwarden_agent = ?,
+                                identity_file = ?, identities_only = ?, password_auth = ?, use_termhub_agent = ?,
+                                updated_at = ?
                 WHERE alias = ? AND deleted_at IS NULL
                 """, arguments: values + [originalAlias])
         }
         if originalAlias == nil || db.changesCount == 0 {
             try db.execute(sql: """
-                INSERT INTO host (alias, host_name, user, port, use_bitwarden_agent, updated_at, id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO host (alias, host_name, user, port, use_bitwarden_agent,
+                                  identity_file, identities_only, password_auth, use_termhub_agent,
+                                  updated_at, id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: values + [newID(), stamp])
         }
         if let originalAlias, originalAlias != host.alias {

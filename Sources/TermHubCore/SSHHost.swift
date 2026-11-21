@@ -34,7 +34,8 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
     /// con PTY (`-t`) en lugar de abrir el shell de login directamente.
     public func sshCommand(controlPath: String?, remoteCommand: String? = nil) -> String? {
         guard isSafeAlias else { return nil }
-        var parts = ["/usr/bin/ssh"]
+        // El token de cierre de la pestaña nunca viaja al servidor, aunque el config tenga `SendEnv *`.
+        var parts = ["/usr/bin/ssh", "-o SendEnv=-\(Self.closeTokenVariable)"]
         if remoteCommand != nil { parts.append("-t") }
         if let controlPath, Self.isShellSafePath(controlPath) {
             // ControlPersist=no: el master muere con la pestaña aunque el config diga otra cosa.
@@ -43,6 +44,30 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
         parts += ["--", alias]
         if let remoteCommand { parts.append(Self.singleQuoted(remoteCommand)) }
         return parts.joined(separator: " ")
+    }
+
+    /// Variable con el token de la pestaña: el aviso de cierre solo cuenta si lo trae.
+    public static let closeTokenVariable = "TERMHUB_TAB_TOKEN"
+    /// Título de la notificación OSC 777 con la que el envoltorio pide cerrar la pestaña.
+    public static let closeNotificationTitle = "termhub-exit"
+
+    /// Envuelve el comando de una pestaña. Ghostty siempre espera una tecla cuando la
+    /// pestaña corre un comando, así que al salir bien el envoltorio avisa a TermHub
+    /// (OSC 777 con el token de la pestaña) y la app la cierra. Si ssh mismo falla
+    /// (código 255: no conectó, se cortó) antes espera Enter para que el error quede a la vista.
+    public static func pausingOnConnectionFailure(_ command: String) -> String {
+        let script = command + #"; s=$?; if [ "$s" -eq 255 ]; then "#
+            + #"printf '\n\033[2m[La conexión falló o se cortó. Presiona Enter para cerrar.]\033[0m'; read _; fi; "#
+            + #"printf '\033]777;notify;\#(closeNotificationTitle);%s\a' "$\#(closeTokenVariable)"; exit "$s""#
+        return "/bin/sh -c " + singleQuoted(script)
+    }
+
+    /// Para comandos de un solo uso (`ssh-copy-id`): siempre espera Enter, para que el
+    /// resultado o el error quede a la vista antes de cerrar la pestaña.
+    public static func pausingAlways(_ command: String) -> String {
+        let script = command + #"; s=$?; printf '\n\033[2m[Terminó con código %s. Presiona Enter para cerrar.]\033[0m' "$s"; "#
+            + #"read _; printf '\033]777;notify;\#(closeNotificationTitle);%s\a' "$\#(closeTokenVariable)"; exit "$s""#
+        return "/bin/sh -c " + singleQuoted(script)
     }
 
     /// Un solo argumento para el shell local, sea cual sea su contenido.

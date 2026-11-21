@@ -10,19 +10,39 @@ public struct ManagedHost: Equatable, Sendable {
     public var port: Int?
     /// Firma con el agente SSH de Bitwarden en vez de `SSH_AUTH_SOCK`.
     public var useBitwardenAgent: Bool
+    /// `IdentityFile`: llave privada en disco, o la pública de una llave del agente
+    /// (ssh firma con la que coincida). Ruta absoluta o `~/…`.
+    public var identityFile: String?
+    /// `IdentitiesOnly yes`: ssh ofrece solo `identityFile`, no todas las llaves del agente
+    /// (evita "Too many authentication failures" con agentes de muchas llaves).
+    public var identitiesOnly: Bool
+    /// Contraseña guardada en el Keychain y entregada por el askpass de TermHub.
+    public var passwordAuth: Bool
+    /// Firma con el agente SSH propio de TermHub (llaves en el Keychain). Excluye a Bitwarden.
+    public var useTermHubAgent: Bool
 
     public static let bitwardenAgent = "~/Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock"
+    /// Sin espacios: va sin comillas en `IdentityAgent`.
+    public static let termHubAgent = "~/.termhub/agent.sock"
 
-    public init(alias: String, hostName: String, user: String? = nil, port: Int? = nil, useBitwardenAgent: Bool = true) {
+    public init(alias: String, hostName: String, user: String? = nil, port: Int? = nil, useBitwardenAgent: Bool = true,
+                identityFile: String? = nil, identitiesOnly: Bool = false, passwordAuth: Bool = false,
+                useTermHubAgent: Bool = false) {
         self.alias = alias
         self.hostName = hostName
         self.user = user
         self.port = port
         self.useBitwardenAgent = useBitwardenAgent
+        self.identityFile = identityFile
+        self.identitiesOnly = identitiesOnly
+        self.passwordAuth = passwordAuth
+        self.useTermHubAgent = useTermHubAgent
     }
 
     public enum Invalid: Error, Equatable {
-        case alias, hostName, user, port
+        case alias, hostName, user, port, identityFile
+        /// `IdentityAgent` admite uno solo.
+        case twoAgents
     }
 
     /// Cada valor termina dentro de un archivo de ssh_config: sin espacios,
@@ -32,6 +52,15 @@ public struct ManagedHost: Equatable, Sendable {
         guard Self.isSafe(hostName, extra: ".-:") else { throw Invalid.hostName }
         if let user { guard Self.isSafe(user, extra: "._-") else { throw Invalid.user } }
         if let port { guard (1...65535).contains(port) else { throw Invalid.port } }
+        if let identityFile { guard Self.isSafeIdentityFile(identityFile) else { throw Invalid.identityFile } }
+        guard !(useBitwardenAgent && useTermHubAgent) else { throw Invalid.twoAgents }
+    }
+
+    /// Ruta absoluta o bajo `~/`, sin espacios ni comillas (va sin comillas en ssh_config)
+    /// ni `%`, que ssh expandiría como token.
+    static func isSafeIdentityFile(_ path: String) -> Bool {
+        (path.hasPrefix("/") || path.hasPrefix("~/")) && path.count > 2
+            && path.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "/._-~@+".contains($0)) }
     }
 
     private static func isSafe(_ value: String, extra: String) -> Bool {
@@ -43,10 +72,15 @@ public struct ManagedHost: Equatable, Sendable {
         var lines = ["Host \(alias)", "  HostName \(hostName)"]
         if let user { lines.append("  User \(user)") }
         if let port { lines.append("  Port \(port)") }
-        if useBitwardenAgent {
-            lines.append("  IdentityAgent \(Self.bitwardenAgent)")
+        if useBitwardenAgent { lines.append("  IdentityAgent \(Self.bitwardenAgent)") }
+        if useTermHubAgent { lines.append("  IdentityAgent \(Self.termHubAgent)") }
+        if let identityFile { lines.append("  IdentityFile \(identityFile)") }
+        if identitiesOnly {
+            lines.append("  IdentitiesOnly yes")
+        } else if useBitwardenAgent {
             lines.append("  IdentitiesOnly no")
         }
+        if passwordAuth { lines.append("  PreferredAuthentications password,keyboard-interactive") }
         lines.append("  ServerAliveInterval 30")
         lines.append("  ServerAliveCountMax 4")
         return lines.joined(separator: "\n")
@@ -146,7 +180,12 @@ public struct ManagedHostsFile: Sendable {
             case "hostname": hosts[hosts.count - 1].hostName = value
             case "user": hosts[hosts.count - 1].user = value
             case "port": hosts[hosts.count - 1].port = Int(value)
-            case "identityagent": hosts[hosts.count - 1].useBitwardenAgent = value == ManagedHost.bitwardenAgent
+            case "identityagent":
+                hosts[hosts.count - 1].useBitwardenAgent = value == ManagedHost.bitwardenAgent
+                hosts[hosts.count - 1].useTermHubAgent = value == ManagedHost.termHubAgent
+            case "identityfile": hosts[hosts.count - 1].identityFile = value
+            case "identitiesonly": hosts[hosts.count - 1].identitiesOnly = value.lowercased() == "yes"
+            case "preferredauthentications": hosts[hosts.count - 1].passwordAuth = value.hasPrefix("password")
             default: break
             }
         }

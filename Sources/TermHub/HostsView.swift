@@ -127,7 +127,11 @@ struct HostsView: View {
 
     private var hostsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Hosts")
+            HStack(alignment: .firstTextBaseline) {
+                sectionTitle("Hosts")
+                Spacer()
+                sourceLegend
+            }
             if store.visibleHosts.isEmpty {
                 Text(store.hosts.isEmpty ? "No hay hosts en ~/.ssh/config." : "Ningún host coincide.")
                     .foregroundStyle(Theme.secondaryText)
@@ -144,7 +148,9 @@ struct HostsView: View {
             HostCard(
                 host: host,
                 os: store.library.metadata(for: host.alias).os,
-                isSelected: store.selectedHost == host.alias
+                isSelected: store.selectedHost == host.alias,
+                source: HostSource(inTermHub: store.managedHost(host.alias) != nil,
+                                   inConfig: store.configAliases.contains(host.alias))
             )
             .onTapGesture(count: 2) { store.open(host) }
             .simultaneousGesture(TapGesture().onEnded { store.selectedHost = host.alias })
@@ -201,6 +207,22 @@ struct HostsView: View {
         }
         newGroupName = ""
         pendingGroupAlias = nil
+    }
+
+    /// Qué significa el ícono de la esquina de cada host.
+    private var sourceLegend: some View {
+        HStack(spacing: 12) {
+            ForEach([HostSource.termhub, .sshConfig, .both], id: \.symbol) { source in
+                Label {
+                    Text(source == .termhub ? "TermHub" : source == .sshConfig ? "~/.ssh/config" : "Importado")
+                } icon: {
+                    Image(systemName: source.symbol).foregroundStyle(source.tint)
+                }
+                .help(source.help)
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.secondaryText)
     }
 
     private func sectionTitle(_ text: String) -> some View {

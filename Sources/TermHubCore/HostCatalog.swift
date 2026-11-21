@@ -79,6 +79,8 @@ public final class HostCatalog {
             case .hostName: "Host inválido: usa un nombre o IP sin espacios."
             case .user: "Usuario inválido."
             case .port: "Puerto inválido (1-65535)."
+            case .identityFile: "Llave inválida: usa una ruta absoluta o ~/…, sin espacios."
+            case .twoAgents: "Elige un solo agente: Bitwarden o TermHub."
             case nil: error.localizedDescription
             }
         }

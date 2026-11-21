@@ -12,6 +12,10 @@ struct HomeView: View {
                 switch store.section {
                 case .hosts:
                     HostsView()
+                case .knownHosts:
+                    KnownHostsView()
+                case .keychain:
+                    KeychainView()
                 default:
                     PlaceholderSection(section: store.section)
                 }
@@ -67,11 +71,12 @@ private struct PlaceholderSection: View {
 
     private var phase: String {
         switch section {
-        case .keychain, .knownHosts: "fase 2"
-        case .portForwarding: "fase 3"
-        case .sftp: "fase 4"
-        case .s3: "fase 5"
-        case .logs, .hosts: "una fase posterior"
+        case .keychain, .knownHosts: "fase 1"
+        case .portForwarding: "fase 2"
+        case .sftp: "fase 3"
+        case .s3: "fase 4"
+        case .logs: "fase 5"
+        case .hosts: "una fase posterior"
         }
     }
 

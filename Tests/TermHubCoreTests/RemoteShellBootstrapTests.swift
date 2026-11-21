@@ -60,10 +60,10 @@ import Testing
     @Test func sshCommandWithRemoteCommand() {
         let host = SSHHost(alias: "web")
         #expect(host.sshCommand(controlPath: "/tmp/s/ab", remoteCommand: "echo 'hi'")
-            == "/usr/bin/ssh -t -o ControlMaster=auto -o ControlPersist=no -o ControlPath=/tmp/s/ab -- web 'echo '\\''hi'\\'''")
+            == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -t -o ControlMaster=auto -o ControlPersist=no -o ControlPath=/tmp/s/ab -- web 'echo '\\''hi'\\'''")
         // Ruta insegura: sin ControlPath, pero el comando remoto sigue.
-        #expect(host.sshCommand(controlPath: "/tmp/a b", remoteCommand: "x") == "/usr/bin/ssh -t -- web 'x'")
-        #expect(host.sshCommand(controlPath: nil) == "/usr/bin/ssh -- web")
+        #expect(host.sshCommand(controlPath: "/tmp/a b", remoteCommand: "x") == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -t -- web 'x'")
+        #expect(host.sshCommand(controlPath: nil) == "/usr/bin/ssh -o SendEnv=-TERMHUB_TAB_TOKEN -- web")
         #expect(SSHHost(alias: "-oProxyCommand=x").sshCommand(controlPath: nil, remoteCommand: "x") == nil)
     }
 

@@ -1,7 +1,15 @@
 import AppKit
 import SwiftUI
 
+/// Punto de entrada: el mismo binario es la app o el askpass de ssh (ver `AskpassMode`).
 @main
+enum Entry {
+    @MainActor static func main() {
+        if AskpassMode.isRequested { AskpassMode.run() }
+        TermHubApp.main()
+    }
+}
+
 struct TermHubApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = SessionStore()
@@ -74,6 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// Cierra el socket del agente para que `~/.termhub/agent.sock` no quede huérfano.
+    func applicationWillTerminate(_ notification: Notification) {
+        store?.agent.stop()
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if quitConfirmed || store?.confirmQuit() != false { return .terminateNow }
