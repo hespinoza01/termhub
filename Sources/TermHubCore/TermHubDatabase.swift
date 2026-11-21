@@ -282,7 +282,7 @@ public final class TermHubDatabase: Sendable {
                                           bindAddress: row["bind_address"], listenPort: row["listen_port"],
                                           targetHost: row["target_host"], targetPort: row["target_port"],
                                           autoStart: row["auto_start"] == 1)
-                return (try? forward.validate()) == nil ? forward : nil
+                return (try? forward.validate()) != nil ? forward : nil
             }
         }
     }
