@@ -2,10 +2,48 @@ import AppKit
 import SwiftUI
 import TermHubCore
 
+/// De dónde sale un host de la lista.
+enum HostSource {
+    /// Solo en la base de datos de TermHub.
+    case termhub
+    /// Solo en `~/.ssh/config`: TermHub lo lee pero no lo edita.
+    case sshConfig
+    /// Importado: está en `~/.ssh/config` y en TermHub; mandan los valores de TermHub.
+    case both
+
+    init(inTermHub: Bool, inConfig: Bool) {
+        self = inTermHub ? (inConfig ? .both : .termhub) : .sshConfig
+    }
+
+    var symbol: String {
+        switch self {
+        case .termhub: "cylinder.split.1x2.fill"
+        case .sshConfig: "doc.text.fill"
+        case .both: "arrow.triangle.merge"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .termhub, .both: Theme.accent
+        case .sshConfig: Theme.secondaryText
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .termhub: "Registrado en TermHub"
+        case .sshConfig: "Leído de ~/.ssh/config (clic derecho → Importar a TermHub para editarlo)"
+        case .both: "Importado: está en ~/.ssh/config y en TermHub; mandan los valores de TermHub"
+        }
+    }
+}
+
 struct HostCard: View {
     let host: SSHHost
     let os: HostOS?
     let isSelected: Bool
+    let source: HostSource
     @State private var hovering = false
 
     var body: some View {
@@ -28,6 +66,13 @@ struct HostCard: View {
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(Theme.accent, lineWidth: isSelected ? 1.5 : 0)
         )
+        .overlay(alignment: .topTrailing) {
+            Image(systemName: source.symbol)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(source.tint)
+                .padding(6)
+                .help(source.help)
+        }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .help([host.user, host.hostName].compactMap { $0 }.joined(separator: "@"))

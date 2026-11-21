@@ -92,6 +92,8 @@ enum HomeSection: String, CaseIterable, Identifiable {
 @MainActor
 final class SessionStore: ObservableObject {
     @Published private(set) var hosts: [SSHHost] = []
+    /// Alias definidos en `~/.ssh/config` (sin contar `termhub.conf`, que genera la app).
+    @Published private(set) var configAliases: Set<String> = []
     /// Hosts de la BD (exportados a `~/.ssh/termhub.conf`): los únicos que la app puede editar o borrar.
     @Published private(set) var managedHosts: [ManagedHost] = []
     @Published private(set) var library = Library()
@@ -163,11 +165,15 @@ final class SessionStore: ObservableObject {
         reloadGeneration += 1
         let generation = reloadGeneration
         Task {
+            // termhub.conf se salta: sus hosts ya vienen de la BD, y así `configAliases`
+            // refleja solo lo que el usuario escribió en su config.
             let parsed = await Task.detached {
-                SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"), sshDirectory: sshDirectory)
+                SSHConfigParser.load(from: sshDirectory.appendingPathComponent("config"), sshDirectory: sshDirectory,
+                                     skipping: [sshDirectory.appendingPathComponent(ManagedHostsFile.fileName)])
             }.value
             // Una recarga vieja que termina tarde no pisa a una más nueva.
             guard generation == reloadGeneration else { return }
+            configAliases = Set(parsed.map(\.alias))
             hosts = catalog.visibleHosts(adding: parsed)
         }
     }
