@@ -83,3 +83,53 @@ public struct PortForward: Identifiable, Equatable, Sendable {
         return inet_pton(AF_INET6, value, &address) == 1
     }
 }
+
+// MARK: - Argumentos de ssh
+
+extension PortForward {
+    /// Marca en el argv (`-o Tag=…`) para reconocer túneles de TermHub que quedaron vivos
+    /// si la app se cayó sin cerrarlos.
+    public static let tagPrefix = "termhub-tunnel-"
+    public var tag: String { Self.tagPrefix + id.uuidString.lowercased() }
+
+    /// Spec de `-L`/`-R` (`bind:puerto:destino:puerto`) o `-D` (`bind:puerto`). Las IPv6
+    /// van entre corchetes; `*` escucha en todas las interfaces.
+    public var forwardSpec: String {
+        let listen = "\(Self.bracketed(bindAddress)):\(listenPort)"
+        guard kind != .dynamic, let targetHost, let targetPort else { return listen }
+        return "\(listen):\(Self.bracketed(targetHost)):\(targetPort)"
+    }
+
+    var flag: String {
+        switch kind {
+        case .local: "-L"
+        case .remote: "-R"
+        case .dynamic: "-D"
+        }
+    }
+
+    /// argv de `/usr/bin/ssh` (sin el ejecutable): sin shell, así que ningún valor se
+    /// interpreta. `-N` sin comando remoto; `ExitOnForwardFailure` para que un puerto que
+    /// no se puede abrir termine el proceso en vez de dejar un túnel a medias.
+    public func sshArguments(passwordAuth: Bool) throws -> [String] {
+        try validate()
+        var options = [
+            "ExitOnForwardFailure=yes",
+            "ServerAliveInterval=15", "ServerAliveCountMax=3",
+            // Proceso propio: ni usa ni deja una sesión maestra de las pestañas.
+            "ControlMaster=no", "ControlPath=none",
+            "SendEnv=-TERMHUB_*",
+            "Tag=\(tag)",
+        ]
+        if passwordAuth {
+            options += ["BatchMode=no", "NumberOfPasswordPrompts=1", "KbdInteractiveAuthentication=no"]
+        } else {
+            options.append("BatchMode=yes")
+        }
+        return ["-N", "-T"] + options.flatMap { ["-o", $0] } + [flag, forwardSpec, "--", hostAlias]
+    }
+
+    static func bracketed(_ address: String) -> String {
+        address.contains(":") ? "[\(address)]" : address
+    }
+}
