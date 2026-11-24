@@ -181,6 +181,78 @@ import Testing
     }
 }
 
+extension SFTPIntegrationTests {
+    /// Servidor a servidor: origen y destino son dos carpetas del mismo sshd, cada una por su
+    /// propia conexión (dos ssh unidos por una tubería en este Mac).
+    @Test func relayFileAndDirectory() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let a = f.server.appendingPathComponent("a"), b = f.server.appendingPathComponent("b")
+        try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+
+        let big = a.appendingPathComponent("datos.bin")
+        try randomFile(big, bytes: 20 * 1024 * 1024)
+        let progress = Bytes()
+        try await FileTransfer.relay(from: f.remote, path: big.path, isDirectory: false, size: 20 * 1024 * 1024,
+                                     to: f.remote, path: FilePaths.join(b.path, "datos.bin"), replace: false) { progress.set($0) }
+        #expect(try sha(b.appendingPathComponent("datos.bin")) == sha(big))
+        #expect(progress.current == 20 * 1024 * 1024)
+
+        let tree = a.appendingPathComponent("mi proyecto")
+        try FileManager.default.createDirectory(at: tree.appendingPathComponent("sub carpeta/más"), withIntermediateDirectories: true)
+        try Data("dentro".utf8).write(to: tree.appendingPathComponent("sub carpeta/más/archivo con espacios.txt"))
+        try await FileTransfer.relay(from: f.remote, path: tree.path, isDirectory: true, size: nil,
+                                     to: f.remote, path: FilePaths.join(b.path, "copia"), replace: false) { _ in }
+        #expect(try String(contentsOf: b.appendingPathComponent("copia/sub carpeta/más/archivo con espacios.txt"),
+                           encoding: .utf8) == "dentro")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: b.path).sorted() == ["copia", "datos.bin"])
+    }
+
+    @Test func relayConflictAndCancelLeaveNothingBehind() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let a = f.server.appendingPathComponent("a"), b = f.server.appendingPathComponent("b")
+        try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+        let small = a.appendingPathComponent("nota.txt")
+        try Data("nuevo".utf8).write(to: small)
+        try Data("viejo".utf8).write(to: b.appendingPathComponent("nota.txt"))
+
+        // Sin reemplazar: falla con alreadyExists y el destino queda igual.
+        do {
+            try await FileTransfer.relay(from: f.remote, path: small.path, isDirectory: false, size: 5,
+                                         to: f.remote, path: FilePaths.join(b.path, "nota.txt"), replace: false) { _ in }
+            Issue.record("debía fallar")
+        } catch let error as FileSystemError {
+            #expect(error == .alreadyExists(FilePaths.join(b.path, "nota.txt")), "\(error)")
+        }
+        #expect(try String(contentsOf: b.appendingPathComponent("nota.txt"), encoding: .utf8) == "viejo")
+
+        // Origen inexistente: el error es el del origen, no el del destino incompleto.
+        do {
+            try await FileTransfer.relay(from: f.remote, path: a.appendingPathComponent("no-existe").path, isDirectory: false,
+                                         size: 5, to: f.remote, path: FilePaths.join(b.path, "x"), replace: false) { _ in }
+            Issue.record("debía fallar")
+        } catch let error as FileSystemError {
+            #expect(error == .notFound(a.appendingPathComponent("no-existe").path), "\(error)")
+        }
+
+        // Cancelar a mitad: no quedan temporales en el destino.
+        let big = a.appendingPathComponent("grande.bin")
+        try randomFile(big, bytes: 64 * 1024 * 1024)
+        let relay = Task {
+            try await FileTransfer.relay(from: f.remote, path: big.path, isDirectory: false, size: 64 * 1024 * 1024,
+                                         to: f.remote, path: FilePaths.join(b.path, "grande.bin"), replace: false) { _ in }
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        relay.cancel()
+        if case .success = await relay.result { Issue.record("el relay terminó antes de cancelarse") }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: b.path) == ["nota.txt"])
+    }
+}
+
 @Suite struct LocalFileOperationTests {
     @Test func makeRenameDeleteExists() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -241,8 +313,8 @@ import Testing
     }
 
     private func job(_ name: String) -> TransferJob {
-        TransferJob(direction: .upload, source: "/local/\(name)", destinationDirectory: "/srv", destinationName: name,
-                    isDirectory: false, total: 10)
+        TransferJob(from: .local, to: .host("srv"), source: "/local/\(name)", destinationDirectory: "/srv",
+                    destinationName: name, isDirectory: false, total: 10)
     }
 
     private func waitIdle(_ queue: TransferQueue) async {

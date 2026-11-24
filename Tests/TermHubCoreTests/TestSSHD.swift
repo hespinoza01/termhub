@@ -15,7 +15,15 @@ struct TestSSHD {
         try? pkill.run()
         pkill.waitUntilExit()
         process.terminate()
-        process.waitUntilExit()
+        // `waitUntilExit` a veces no se entera de que sshd ya salió y bloquea la suite: se
+        // espera con plazo, preguntando al kernel si el pid sigue vivo.
+        let pid = process.processIdentifier
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, kill(pid, 0) == 0 || errno != ESRCH {
+            if !process.isRunning { return }
+            usleep(20_000)
+        }
+        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
     }
 
     /// sshd sin privilegios en 127.0.0.1 y un config de cliente con alias `t` que lo usa.
