@@ -26,11 +26,7 @@ public enum FileTransfer {
         if isDirectory {
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             let name = FilePaths.components(path).last ?? ""
-            let script = """
-                [ -e \(RemoteFileSystem.quoted(path)) ] || exit \(RemoteFileSystem.Exit.notFound)
-                [ -d \(RemoteFileSystem.quoted(path)) ] || exit \(RemoteFileSystem.Exit.notADirectory)
-                cd -- \(RemoteFileSystem.quoted(FilePaths.parent(path))) && tar -cf - -- \(RemoteFileSystem.quoted(name))
-                """
+            let script = sendDirectoryScript(path)
             // bsdtar rechaza por defecto rutas absolutas y `..` en el archivo: lo que mande
             // el servidor no sale del temporal.
             let tar = Process()
@@ -46,11 +42,7 @@ public enum FileTransfer {
             try quarantineTree(extracted)
             try place(extracted, at: destination, replace: replace)
         } else {
-            let script = """
-                [ -e \(RemoteFileSystem.quoted(path)) ] || exit \(RemoteFileSystem.Exit.notFound)
-                [ -d \(RemoteFileSystem.quoted(path)) ] && exit \(RemoteFileSystem.Exit.isDirectory)
-                cat -- \(RemoteFileSystem.quoted(path))
-                """
+            let script = sendFileScript(path)
             guard FileManager.default.createFile(atPath: staging.path, contents: nil, attributes: [.posixPermissions: 0o600]),
                   let handle = FileHandle(forWritingAtPath: staging.path) else {
                 throw FileSystemError.failed("No se pudo crear el archivo en \(parent.path).")
@@ -72,44 +64,156 @@ public enum FileTransfer {
     /// el servidor; si no, lanza `alreadyExists`.
     public static func upload(_ source: URL, to remote: RemoteFileSystem, path rawPath: String, replace: Bool,
                               progress: @escaping Progress) async throws {
-        let path = FilePaths.normalized(rawPath)
-        guard path != "/", !path.isEmpty, path.hasPrefix("/") else { throw FileSystemError.failed("Destino inválido: \(rawPath).") }
+        let path = try validDestination(rawPath)
         let isDirectory = (try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-        let destination = RemoteFileSystem.quoted(path)
-        let parent = RemoteFileSystem.quoted(FilePaths.parent(path))
-        let exists = RemoteFileSystem.Exit.exists
-        // Si no se reemplaza, algo que aparezca en el destino mientras tanto tampoco se pisa.
-        let guardExisting = replace ? "" : "{ [ -e \(destination) ] || [ -L \(destination) ]; } && exit \(exists)"
         if isDirectory {
-            try await uploadDirectory(source, to: remote, path: path, replace: replace, guardExisting: guardExisting,
-                                      progress: progress)
+            try await uploadDirectory(named: source.lastPathComponent, to: remote, path: path, replace: replace) { extract, paths in
+                let tar = Process()
+                tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                tar.arguments = ["-cf", "-", "-C", source.deletingLastPathComponent().path, "--", source.lastPathComponent]
+                // Sin archivos `._*` de metadatos de macOS en el servidor.
+                tar.environment = ["COPYFILE_DISABLE": "1"]
+                try await stream(remote, script: extract, paths: paths, localProcess: tar, direction: .upload,
+                                 progress: progress)
+            }
         } else {
             let size = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 } ?? 0
-            // `wc -c`: si el flujo se corta, el temporal no llega al tamaño y se descarta.
-            let script = """
-                \(guardExisting)
-                [ -d \(destination) ] && [ ! -L \(destination) ] && exit \(RemoteFileSystem.Exit.isDirectory)
-                t=$(mktemp \(parent)/.termhub-up.XXXXXX) || exit 1
-                trap 'rm -f -- "$t"' EXIT HUP INT TERM
-                cat > "$t" || exit 1
-                [ "$(wc -c < "$t" | tr -d ' ')" -eq \(size) ] || exit \(RemoteFileSystem.Exit.incomplete)
-                m=$(umask); chmod "$(printf %o $(( 0666 & ~m )))" "$t"
-                \(replace ? "[ -L \(destination) ] && rm -f -- \(destination)" : guardExisting)
-                mv -f -- "$t" \(destination) || exit 1
-                """
             guard let handle = FileHandle(forReadingAtPath: source.path) else { throw FileSystemError.notFound(source.path) }
             defer { try? handle.close() }
-            try await stream(remote, script: script, paths: [path], source: handle, direction: .upload, progress: progress)
+            try await stream(remote, script: receiveFileScript(path, size: Int64(size), replace: replace), paths: [path],
+                             source: handle, direction: .upload, progress: progress)
         }
     }
 
-    /// En dos llamadas: la primera solo extrae en un temporal del servidor y devuelve su
-    /// ruta; la segunda, solo si todo terminó bien de los dos lados, reemplaza el destino.
-    /// Un tar cortado justo entre dos entradas parece completo: nunca debe llegar al destino.
-    static func uploadDirectory(_ source: URL, to remote: RemoteFileSystem, path: String, replace: Bool,
-                                guardExisting: String, progress: @escaping Progress) async throws {
+    // MARK: Entre servidores
+
+    /// Copia `path` de `source` a `destinationPath` de `destination`, pasando por este Mac en
+    /// streaming (sin disco local): lo que manda un ssh entra por el stdin del otro. Mismas
+    /// garantías que una subida: temporal junto al destino, `wc -c` en archivos y, en
+    /// carpetas, el reemplazo solo si las dos mitades terminaron bien.
+    /// `size`: bytes del archivo de origen (en carpetas no se usa).
+    public static func relay(from source: RemoteFileSystem, path: String, isDirectory: Bool, size: Int64?,
+                             to destination: RemoteFileSystem, path rawDestination: String, replace: Bool,
+                             progress: @escaping Progress) async throws {
+        let target = try validDestination(rawDestination)
+        if isDirectory {
+            let name = FilePaths.components(path).last ?? ""
+            try await uploadDirectory(named: name, to: destination, path: target, replace: replace) { extract, paths in
+                try await pipe(from: source, script: sendDirectoryScript(path), paths: [path],
+                               to: destination, script: extract, paths: paths, progress: progress)
+            }
+        } else {
+            guard let size else { throw FileSystemError.failed("No se conoce el tamaño de \(path).") }
+            try await pipe(from: source, script: sendFileScript(path), paths: [path],
+                           to: destination, script: receiveFileScript(target, size: size, replace: replace), paths: [target],
+                           progress: progress)
+        }
+    }
+
+    /// Corre los dos ssh a la vez, unidos por una tubería. Si uno falla o se cancela, el otro
+    /// también se corta; el error que se informa es el primero que ocurrió (la causa).
+    static func pipe(from source: RemoteFileSystem, script sourceScript: String, paths sourcePaths: [String],
+                     to destination: RemoteFileSystem, script destinationScript: String, paths destinationPaths: [String],
+                     progress: @escaping Progress) async throws {
+        let pipe = Pipe()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let first = FirstError()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                do {
+                    try await stream(source, script: sourceScript, paths: sourcePaths, sink: pipe.fileHandleForWriting,
+                                     direction: .download, progress: { _ in })
+                } catch {
+                    first.record(error)
+                    try? pipe.fileHandleForWriting.close()
+                    throw error
+                }
+                // Fin del origen: el destino ve EOF y termina.
+                try? pipe.fileHandleForWriting.close()
+            }
+            group.addTask {
+                do {
+                    try await stream(destination, script: destinationScript, paths: destinationPaths,
+                                     source: pipe.fileHandleForReading, direction: .upload, progress: progress)
+                } catch {
+                    first.record(error)
+                    // El origen deja de poder escribir (EPIPE) y termina.
+                    try? pipe.fileHandleForReading.close()
+                    throw error
+                }
+                try? pipe.fileHandleForReading.close()
+            }
+            do {
+                try await group.waitForAll()
+            } catch {
+                group.cancelAll()
+                while (try? await group.next()) != nil {}
+                throw first.error ?? error
+            }
+        }
+    }
+
+    // MARK: Scripts
+
+    static func validDestination(_ rawPath: String) throws -> String {
+        let path = FilePaths.normalized(rawPath)
+        guard path != "/", !path.isEmpty, path.hasPrefix("/") else { throw FileSystemError.failed("Destino inválido: \(rawPath).") }
+        return path
+    }
+
+    /// Manda un archivo por stdout.
+    static func sendFileScript(_ path: String) -> String {
+        """
+        [ -e \(RemoteFileSystem.quoted(path)) ] || exit \(RemoteFileSystem.Exit.notFound)
+        [ -d \(RemoteFileSystem.quoted(path)) ] && exit \(RemoteFileSystem.Exit.isDirectory)
+        cat -- \(RemoteFileSystem.quoted(path))
+        """
+    }
+
+    /// Manda una carpeta como tar por stdout (con su nombre como única entrada de primer nivel).
+    static func sendDirectoryScript(_ path: String) -> String {
+        let name = FilePaths.components(path).last ?? ""
+        return """
+            [ -e \(RemoteFileSystem.quoted(path)) ] || exit \(RemoteFileSystem.Exit.notFound)
+            [ -d \(RemoteFileSystem.quoted(path)) ] || exit \(RemoteFileSystem.Exit.notADirectory)
+            cd -- \(RemoteFileSystem.quoted(FilePaths.parent(path))) && tar -cf - -- \(RemoteFileSystem.quoted(name))
+            """
+    }
+
+    /// Si no se reemplaza, algo que aparezca en el destino mientras tanto tampoco se pisa.
+    static func guardExisting(_ path: String, replace: Bool) -> String {
         let destination = RemoteFileSystem.quoted(path)
-        let name = RemoteFileSystem.quoted(source.lastPathComponent)
+        return replace ? "" : "{ [ -e \(destination) ] || [ -L \(destination) ]; } && exit \(RemoteFileSystem.Exit.exists)"
+    }
+
+    /// Recibe un archivo por stdin en un temporal junto a `path` y lo mueve al final.
+    /// `wc -c`: si el flujo se corta, el temporal no llega al tamaño y se descarta.
+    static func receiveFileScript(_ path: String, size: Int64, replace: Bool) -> String {
+        let destination = RemoteFileSystem.quoted(path)
+        let parent = RemoteFileSystem.quoted(FilePaths.parent(path))
+        let guardExisting = guardExisting(path, replace: replace)
+        return """
+            \(guardExisting)
+            [ -d \(destination) ] && [ ! -L \(destination) ] && exit \(RemoteFileSystem.Exit.isDirectory)
+            t=$(mktemp \(parent)/.termhub-up.XXXXXX) || exit 1
+            trap 'rm -f -- "$t"' EXIT HUP INT TERM
+            cat > "$t" || exit 1
+            [ "$(wc -c < "$t" | tr -d ' ')" -eq \(size) ] || exit \(RemoteFileSystem.Exit.incomplete)
+            m=$(umask); chmod "$(printf %o $(( 0666 & ~m )))" "$t"
+            \(replace ? "[ -L \(destination) ] && rm -f -- \(destination)" : guardExisting)
+            mv -f -- "$t" \(destination) || exit 1
+            """
+    }
+
+    /// En dos llamadas: la primera (`send`) solo extrae en un temporal del servidor; la
+    /// segunda, solo si `send` terminó bien, reemplaza el destino. Un tar cortado justo entre
+    /// dos entradas parece completo: nunca debe llegar al destino.
+    /// `send(extract, paths)` corre el script `extract` alimentándolo con el tar de `name`.
+    static func uploadDirectory(named name: String, to remote: RemoteFileSystem, path: String, replace: Bool,
+                                send: (_ extract: String, _ paths: [String]) async throws -> Void) async throws {
+        let destination = RemoteFileSystem.quoted(path)
+        let quotedName = RemoteFileSystem.quoted(name)
+        let guardExisting = guardExisting(path, replace: replace)
         // El temporal lo nombra el cliente: así se puede borrar ante cualquier fallo, aunque
         // el servidor no haya llegado a responder.
         let staging = FilePaths.join(FilePaths.parent(path), ".termhub-up-\(UUID().uuidString.lowercased())")
@@ -119,25 +223,19 @@ public enum FileTransfer {
             mkdir -m 700 -- \(t) || exit 1
             trap 'rm -rf -- \(t); exit 1' HUP INT TERM
             tar -xf - -C \(t) || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
-            [ -d \(t)/\(name) ] || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
+            [ -d \(t)/\(quotedName) ] || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
             """
-        let tar = Process()
-        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-cf", "-", "-C", source.deletingLastPathComponent().path, "--", source.lastPathComponent]
-        // Sin archivos `._*` de metadatos de macOS en el servidor.
-        tar.environment = ["COPYFILE_DISABLE": "1"]
         do {
-            try await stream(remote, script: extract, paths: [path, staging, source.lastPathComponent], localProcess: tar,
-                             direction: .upload, progress: progress)
+            try await send(extract, [path, staging, name])
             try Task.checkCancellation()
             // Reemplazo sin perder el original si `mv` falla: el viejo se aparta y se
             // restaura, o se borra al final.
             let old = RemoteFileSystem.quoted(staging + ".old")
             let commit = """
-                [ -d \(t)/\(name) ] || exit \(RemoteFileSystem.Exit.incomplete)
+                [ -d \(t)/\(quotedName) ] || exit \(RemoteFileSystem.Exit.incomplete)
                 \(replace ? "{ [ -e \(destination) ] || [ -L \(destination) ]; } && { mv -- \(destination) \(old) || exit 1; }"
                           : guardExisting)
-                if mv -- \(t)/\(name) \(destination); then rm -rf -- \(old) \(t); else
+                if mv -- \(t)/\(quotedName) \(destination); then rm -rf -- \(old) \(t); else
                   { [ -e \(old) ] || [ -L \(old) ]; } && mv -- \(old) \(destination); rm -rf -- \(t); exit 1; fi
                 """
             let arguments = try remote.sshArguments(commit, paths: [path, staging])
@@ -444,4 +542,13 @@ final class TransferWatch: @unchecked Sendable {
 
 private final class StreamBox: @unchecked Sendable {
     var data = Data()
+}
+
+/// El primer error de varias tareas concurrentes (la causa; los demás son consecuencia).
+final class FirstError: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Error?
+
+    func record(_ error: Error) { lock.withLock { if value == nil { value = error } } }
+    var error: Error? { lock.withLock { value } }
 }

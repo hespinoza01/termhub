@@ -1,8 +1,29 @@
 import Foundation
 
-/// Un archivo o carpeta a subir o bajar.
+/// Un lado de una transferencia: este Mac, la conexión propia de un host (sección SFTP)
+/// o la conexión de una pestaña abierta (panel de archivos).
+public enum TransferEndpoint: Hashable, Sendable {
+    case local
+    case host(String)
+    case tab(UUID, label: String)
+
+    public var isLocal: Bool { self == .local }
+
+    /// Nombre para la UI.
+    public var label: String {
+        switch self {
+        case .local: "este Mac"
+        case .host(let alias): alias
+        case .tab(_, let label): label
+        }
+    }
+}
+
+/// Un archivo o carpeta a copiar de un extremo a otro.
 public struct TransferJob: Identifiable, Equatable, Sendable {
-    public enum Direction: Sendable { case upload, download }
+    /// Derivada de los extremos: con este Mac en un lado es subida o bajada; entre dos
+    /// servidores, los bytes pasan por este Mac (relay).
+    public enum Direction: Sendable { case upload, download, relay }
 
     public enum State: Equatable, Sendable {
         case queued
@@ -21,8 +42,9 @@ public struct TransferJob: Identifiable, Equatable, Sendable {
     }
 
     public let id: UUID
-    public let direction: Direction
-    /// Ruta de origen: local en subidas, del servidor en bajadas.
+    public let from: TransferEndpoint
+    public let to: TransferEndpoint
+    /// Ruta de origen, en el extremo `from`.
     public let source: String
     /// Carpeta de destino (del otro lado) y nombre final, que puede cambiar con "mantener ambos".
     public let destinationDirectory: String
@@ -32,11 +54,17 @@ public struct TransferJob: Identifiable, Equatable, Sendable {
     public var total: Int64?
     public internal(set) var state = State.queued
 
-    public init(id: UUID = UUID(), direction: Direction, source: String, destinationDirectory: String,
-                destinationName: String, isDirectory: Bool, total: Int64? = nil) {
-        (self.id, self.direction, self.source) = (id, direction, source)
+    public init(id: UUID = UUID(), from: TransferEndpoint, to: TransferEndpoint, source: String,
+                destinationDirectory: String, destinationName: String, isDirectory: Bool, total: Int64? = nil) {
+        (self.id, self.from, self.to, self.source) = (id, from, to, source)
         (self.destinationDirectory, self.destinationName, self.isDirectory, self.total) =
             (destinationDirectory, destinationName, isDirectory, total)
+    }
+
+    public var direction: Direction {
+        if from.isLocal { return .upload }
+        if to.isLocal { return .download }
+        return .relay
     }
 
     public var destination: String { FilePaths.join(destinationDirectory, destinationName) }
