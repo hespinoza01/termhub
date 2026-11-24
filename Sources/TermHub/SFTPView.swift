@@ -3,65 +3,60 @@ import SwiftUI
 import TermHubCore
 import UniformTypeIdentifiers
 
-/// Sección SFTP: este Mac a la izquierda, el servidor a la derecha y la cola abajo.
+/// Sección SFTP: dos paneles, cada uno con este Mac o un host guardado (como Termius), y la
+/// cola abajo. Entre dos servidores los bytes pasan por este Mac, en streaming.
 struct SFTPView: View {
     @EnvironmentObject private var store: SessionStore
     @ObservedObject var sftp: SFTPService
-    @StateObject private var local = DirectoryPaneModel()
-    @StateObject private var remote = DirectoryPaneModel()
-    @AppStorage("sftpHost") private var host = ""
+    @StateObject private var left = DirectoryPaneModel()
+    @StateObject private var right = DirectoryPaneModel()
+    /// "local", "host:<alias>" o "" (sin elegir).
+    @AppStorage("sftpLeft") private var leftKey = "local"
+    @AppStorage("sftpRight") private var rightKey = ""
     @State private var showQueue = true
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                FilePane(model: local, title: "Este Mac", isRemote: false, onDropPaths: { paths in download(paths) },
-                         onDropURLs: { _ in }, onRetry: { local.refresh() })
+                side(.left)
                 transferButtons
-                VStack(spacing: 0) {
-                    hostBar
-                    FilePane(model: remote, title: host.isEmpty ? "Servidor" : host, isRemote: true,
-                             onDropPaths: { _ in }, onDropURLs: { urls in upload(urls) }, onRetry: { connect(host) })
-                }
+                side(.right)
             }
             Divider()
             TransferQueueView(sftp: sftp, expanded: $showQueue)
         }
         .onAppear {
-            if local.fileSystem == nil { local.attach(LocalFileSystem()) }
-            if remote.fileSystem == nil, !host.isEmpty { connect(host) }
-            sftp.onFinished = { job in
-                switch job.direction {
-                case .upload: if remote.directory == job.destinationDirectory { remote.refresh() }
-                case .download: if local.directory == job.destinationDirectory { local.refresh() }
-                }
-            }
+            if left.fileSystem == nil { open(.left, key: leftKey) }
+            if right.fileSystem == nil { open(.right, key: rightKey) }
         }
-        .sheet(item: $sftp.pendingConflict, onDismiss: {
-            // Cerrada sin responder: se salta, para no dejar la cola detenida.
-            if sftp.pendingConflict != nil { sftp.resolveConflict(.init(choice: .skip, applyToAll: false)) }
-        }) { pending in
-            ConflictSheet(job: pending.job) { sftp.resolveConflict($0) }
+        .onReceive(sftp.finished) { job in
+            for side in PaneSide.allCases where endpoint(side) == job.to && model(side).directory == job.destinationDirectory {
+                model(side).refresh()
+            }
         }
     }
 
-    private var hostBar: some View {
+    private func side(_ side: PaneSide) -> some View {
+        let endpoint = endpoint(side)
+        return VStack(spacing: 0) {
+            paneBar(side)
+            FilePane(model: model(side), side: side, endpoint: endpoint, hosts: store.hosts.map(\.alias),
+                     onChoose: { open(side, key: $0) },
+                     onDropPaths: { from, paths in copy(paths: paths, from: from, to: side) },
+                     onDropURLs: { urls in copyLocal(urls, to: side) },
+                     onRetry: { open(side, key: key(side)) })
+        }
+    }
+
+    private func paneBar(_ side: PaneSide) -> some View {
         HStack(spacing: 8) {
-            Picker("Host", selection: Binding(get: { host }, set: { connect($0) })) {
-                Text("Elige un host").tag("")
-                ForEach(store.hosts.map(\.alias), id: \.self) { Text($0).tag($0) }
-            }
-            .labelsHidden()
-            .frame(maxWidth: 220)
-            connectionStatus
+            EndpointMenu(selection: key(side), hosts: store.hosts.map(\.alias)) { open(side, key: $0) }
+                .frame(maxWidth: 220, alignment: .leading)
+            if case .host(let alias) = endpoint(side) { ConnectionStatus(state: sftp.state(of: alias)) }
             Spacer()
-            if !host.isEmpty {
-                Button {
-                    sftp.disconnect(host)
-                    sftp.activeHost = nil
-                    remote.attach(nil)
-                } label: { Image(systemName: "xmark.circle") }
-                    .buttonStyle(.borderless).help("Desconectar")
+            if !key(side).isEmpty {
+                Button { open(side, key: "") } label: { Image(systemName: "xmark.circle") }
+                    .buttonStyle(.borderless).help("Cerrar este panel")
             }
         }
         .padding(.horizontal, 10)
@@ -69,26 +64,15 @@ struct SFTPView: View {
         .background(Theme.sidebar)
     }
 
-    @ViewBuilder
-    private var connectionStatus: some View {
-        switch sftp.state(of: host) {
-        case .ready: Label("Conectado", systemImage: "circle.fill").foregroundStyle(.green)
-        case .connecting: Label("Conectando…", systemImage: "circle.dotted").foregroundStyle(.orange)
-        case .failed(let reason): Label(reason, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).lineLimit(1)
-                .help(reason)
-        case .closed: EmptyView()
-        }
-    }
-
     private var transferButtons: some View {
         VStack(spacing: 10) {
             Spacer()
-            Button { upload(local.selectedEntries) } label: { Image(systemName: "arrow.right") }
-                .help("Subir lo seleccionado al servidor")
-                .disabled(local.selectedEntries.isEmpty || remote.fileSystem == nil || remote.directory.isEmpty)
-            Button { download(remote.selectedEntries.map(\.path)) } label: { Image(systemName: "arrow.left") }
-                .help("Bajar lo seleccionado a este Mac")
-                .disabled(remote.selectedEntries.isEmpty || local.directory.isEmpty)
+            Button { copySelection(from: .left, to: .right) } label: { Image(systemName: "arrow.right") }
+                .help(help(from: .left, to: .right))
+                .disabled(!canCopy(from: .left, to: .right))
+            Button { copySelection(from: .right, to: .left) } label: { Image(systemName: "arrow.left") }
+                .help(help(from: .right, to: .left))
+                .disabled(!canCopy(from: .right, to: .left))
             Spacer()
         }
         .buttonStyle(.bordered)
@@ -96,62 +80,161 @@ struct SFTPView: View {
         .background(Theme.sidebar)
     }
 
-    // MARK: Acciones
+    // MARK: Paneles
 
-    private func connect(_ alias: String) {
-        host = alias
-        sftp.activeHost = alias.isEmpty ? nil : alias
-        remote.attach(nil)
-        guard !alias.isEmpty else { return }
-        Task {
-            do {
-                let fileSystem = try await sftp.remoteFileSystem(alias)
-                // Si mientras conectaba se eligió otro host, esta conexión ya no es la del panel.
-                guard host == alias else { return }
-                remote.attach(fileSystem)
-            } catch {
-                guard host == alias else { return }
-                remote.error = (error as? FileSystemError)?.message ?? error.localizedDescription
+    private func model(_ side: PaneSide) -> DirectoryPaneModel { side == .left ? left : right }
+    private func key(_ side: PaneSide) -> String { side == .left ? leftKey : rightKey }
+    private func endpoint(_ side: PaneSide) -> TransferEndpoint? { Self.endpoint(key(side)) }
+
+    static func endpoint(_ key: String) -> TransferEndpoint? {
+        if key == "local" { return .local }
+        if key.hasPrefix("host:"), case let alias = String(key.dropFirst(5)), !alias.isEmpty { return .host(alias) }
+        return nil
+    }
+
+    private func open(_ side: PaneSide, key: String) {
+        if side == .left { leftKey = key } else { rightKey = key }
+        sftp.activeHosts = Set([leftKey, rightKey].compactMap {
+            if case .host(let alias) = Self.endpoint($0) { alias } else { nil }
+        })
+        let model = model(side)
+        model.attach(nil)
+        switch Self.endpoint(key) {
+        case .local: model.attach(LocalFileSystem())
+        case .host(let alias):
+            Task {
+                do {
+                    let fileSystem = try await sftp.remoteFileSystem(alias)
+                    // Si mientras conectaba se eligió otra cosa en este panel, ya no es la suya.
+                    guard self.key(side) == key else { return }
+                    model.attach(fileSystem)
+                } catch {
+                    guard self.key(side) == key else { return }
+                    model.error = (error as? FileSystemError)?.message ?? error.localizedDescription
+                }
             }
+        case .tab, nil: break
         }
     }
 
-    private func upload(_ entries: [FileEntry]) {
-        guard !host.isEmpty, !remote.directory.isEmpty, !entries.isEmpty else { return }
-        sftp.upload(entries, to: remote.directory, on: host)
+    // MARK: Copiar
+
+    private func canCopy(from: PaneSide, to: PaneSide) -> Bool {
+        guard let source = endpoint(from), let target = endpoint(to), source != target else { return false }
+        return !model(from).selectedEntries.isEmpty && model(to).fileSystem != nil && !model(to).directory.isEmpty
+    }
+
+    private func help(from: PaneSide, to: PaneSide) -> String {
+        guard let source = endpoint(from), let target = endpoint(to) else { return "Elige qué abrir en los dos paneles" }
+        if source == target { return "Los dos paneles muestran lo mismo" }
+        let relay = !source.isLocal && !target.isLocal ? " (pasa por este Mac)" : ""
+        return "Copiar lo seleccionado de \(source.label) a \(target.label)\(relay)"
+    }
+
+    private func copySelection(from: PaneSide, to: PaneSide) {
+        guard canCopy(from: from, to: to), let source = endpoint(from), let target = endpoint(to) else { return }
+        sftp.transfer(model(from).selectedEntries, from: source, to: target, directory: model(to).directory)
         showQueue = true
     }
 
-    private func upload(_ urls: [URL]) {
-        upload(urls.map { url in
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 }.map(Int64.init)
-            return FileEntry(name: url.lastPathComponent, path: url.path, kind: isDirectory ? .directory : .file,
-                             isSymlink: false, size: size, modified: nil, permissions: nil)
-        })
-    }
-
-    private func download(_ paths: [String]) {
-        guard !host.isEmpty, !local.directory.isEmpty else { return }
-        let entries = remote.visibleEntries.filter { paths.contains($0.path) }
+    /// Arrastre entre paneles: las rutas del panel `from`, tal como las lista.
+    private func copy(paths: [String], from: PaneSide, to: PaneSide) {
+        guard from != to, let source = endpoint(from), let target = endpoint(to), source != target,
+              !model(to).directory.isEmpty else { return }
+        let entries = model(from).visibleEntries.filter { paths.contains($0.path) }
         guard !entries.isEmpty else { return }
-        sftp.download(entries, from: host, to: local.directory)
+        sftp.transfer(entries, from: source, to: target, directory: model(to).directory)
         showQueue = true
+    }
+
+    /// Archivos de Finder (o del panel local) soltados en un panel remoto: subida.
+    private func copyLocal(_ urls: [URL], to side: PaneSide) {
+        guard let target = endpoint(side), !target.isLocal, !model(side).directory.isEmpty, !urls.isEmpty else { return }
+        sftp.transfer(urls.map(FileEntry.local), from: .local, to: target, directory: model(side).directory)
+        showQueue = true
+    }
+}
+
+enum PaneSide: String, CaseIterable { case left, right }
+
+extension FileEntry {
+    /// Entrada de un archivo local soltado desde Finder.
+    static func local(_ url: URL) -> FileEntry {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let isDirectory = values?.isDirectory == true
+        return FileEntry(name: url.lastPathComponent, path: url.path, kind: isDirectory ? .directory : .file,
+                         isSymlink: false, size: isDirectory ? nil : values?.fileSize.map(Int64.init), modified: nil,
+                         permissions: nil)
+    }
+}
+
+/// Menú "Este Mac / hosts" de un panel.
+private struct EndpointMenu: View {
+    let selection: String
+    let hosts: [String]
+    let choose: (String) -> Void
+
+    var body: some View {
+        Menu {
+            Button { choose("local") } label: { Label("Este Mac", systemImage: "laptopcomputer") }
+            if !hosts.isEmpty { Divider() }
+            ForEach(hosts, id: \.self) { alias in
+                Button { choose("host:" + alias) } label: { Label(alias, systemImage: "server.rack") }
+            }
+        } label: {
+            Label(title, systemImage: icon).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var title: String {
+        switch SFTPView.endpoint(selection) {
+        case .local: "Este Mac"
+        case .host(let alias): alias
+        default: "Elegir host"
+        }
+    }
+
+    private var icon: String {
+        switch SFTPView.endpoint(selection) {
+        case .local: "laptopcomputer"
+        case .host: "server.rack"
+        default: "plus.circle"
+        }
+    }
+}
+
+private struct ConnectionStatus: View {
+    let state: MasterConnection.State
+
+    var body: some View {
+        switch state {
+        case .ready: Label("Conectado", systemImage: "circle.fill").foregroundStyle(.green).font(.system(size: 11))
+        case .connecting: Label("Conectando…", systemImage: "circle.dotted").foregroundStyle(.orange).font(.system(size: 11))
+        case .failed(let reason): Label(reason, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                .font(.system(size: 11)).lineLimit(1).help(reason)
+        case .closed: EmptyView()
+        }
     }
 }
 
 // MARK: - Panel
 
-/// Prefijo del texto que arrastra el panel remoto: rutas del servidor, una por línea.
-private let remoteDragPrefix = "termhub-sftp-remote:\n"
+/// Prefijo del texto que arrastra un panel remoto: `termhub-sftp:<left|right>` y luego las
+/// rutas, una por línea.
+private let dragPrefix = "termhub-sftp:"
 
 private struct FilePane: View {
     @ObservedObject var model: DirectoryPaneModel
-    let title: String
-    let isRemote: Bool
-    let onDropPaths: ([String]) -> Void
+    let side: PaneSide
+    let endpoint: TransferEndpoint?
+    let hosts: [String]
+    let onChoose: (String) -> Void
+    let onDropPaths: (PaneSide, [String]) -> Void
     let onDropURLs: ([URL]) -> Void
     let onRetry: () -> Void
+    private var isRemote: Bool { endpoint.map { !$0.isLocal } ?? false }
     @State private var creatingFolder = false
     @State private var renaming: FileEntry?
     @State private var newName = ""
@@ -207,7 +290,6 @@ private struct FilePane: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
             Text(model.directory).font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
                 .lineLimit(1).truncationMode(.head).textSelection(.enabled)
             Spacer()
@@ -241,10 +323,18 @@ private struct FilePane: View {
 
     @ViewBuilder
     private var content: some View {
-        if model.fileSystem == nil {
-            ContentUnavailableView(isRemote ? "Elige un host" : "Cargando…", systemImage: isRemote ? "server.rack" : "laptopcomputer",
-                                   description: isRemote ? Text("TermHub abre su propia conexión; no necesitas una pestaña.") : nil)
-                .frame(maxHeight: .infinity)
+        if endpoint == nil {
+            VStack(spacing: 12) {
+                Image(systemName: "folder.fill").font(.system(size: 26)).foregroundStyle(Theme.secondaryText)
+                    .frame(width: 60, height: 60).background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 14))
+                Text("Conectar a un host").font(.headline)
+                Text("Elige este Mac o un host guardado para ver sus archivos.\nTermHub abre su propia conexión.")
+                    .multilineTextAlignment(.center).foregroundStyle(Theme.secondaryText).font(.system(size: 12))
+                EndpointMenu(selection: "", hosts: hosts, choose: onChoose)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 8))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let error = model.error {
             ContentUnavailableView {
                 Label("No se pudo abrir", systemImage: "exclamationmark.triangle")
@@ -254,7 +344,7 @@ private struct FilePane: View {
                 Button("Reintentar", action: onRetry)
             }
             .frame(maxHeight: .infinity)
-        } else if model.isLoading && model.entries.isEmpty {
+        } else if model.fileSystem == nil || (model.isLoading && model.entries.isEmpty) {
             ProgressView().frame(maxHeight: .infinity)
         } else if model.visibleEntries.isEmpty {
             Text("Carpeta vacía").foregroundStyle(Theme.secondaryText).frame(maxHeight: .infinity)
@@ -306,14 +396,19 @@ private struct FilePane: View {
     /// Local: archivo real (Finder y el panel remoto lo aceptan). Remoto: rutas como texto marcado.
     private func dragProvider(for entry: FileEntry) -> NSItemProvider {
         let paths = model.selection.contains(entry.path) ? model.selectedEntries.map(\.path) : [entry.path]
-        if isRemote { return NSItemProvider(object: (remoteDragPrefix + paths.joined(separator: "\n")) as NSString) }
+        if isRemote {
+            return NSItemProvider(object: (dragPrefix + side.rawValue + "\n" + paths.joined(separator: "\n")) as NSString)
+        }
         return NSItemProvider(object: URL(fileURLWithPath: entry.path) as NSURL)
     }
 
+    /// Archivos de Finder o del panel local → subida (si este panel es remoto). Texto de otro
+    /// panel remoto → copia desde ese panel (bajada o entre servidores).
     private func drop(_ providers: [NSItemProvider]) -> Bool {
-        if isRemote {
-            let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
-            guard !fileProviders.isEmpty else { return false }
+        guard endpoint != nil else { return false }
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        if !fileProviders.isEmpty {
+            guard isRemote else { return false }
             Task {
                 var urls: [URL] = []
                 for provider in fileProviders {
@@ -328,9 +423,10 @@ private struct FilePane: View {
         }
         guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return false }
         _ = provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let text = object as? String, text.hasPrefix(remoteDragPrefix) else { return }
-            let paths = text.dropFirst(remoteDragPrefix.count).split(separator: "\n").map(String.init)
-            Task { @MainActor in onDropPaths(paths) }
+            guard let text = object as? String, text.hasPrefix(dragPrefix) else { return }
+            var lines = text.dropFirst(dragPrefix.count).split(separator: "\n").map(String.init)
+            guard !lines.isEmpty, let from = PaneSide(rawValue: lines.removeFirst()) else { return }
+            Task { @MainActor in onDropPaths(from, lines) }
         }
         return true
     }
@@ -405,16 +501,16 @@ private struct TransferQueueView: View {
     }
 }
 
-private struct TransferRow: View {
+struct TransferRow: View {
     let job: TransferJob
     let cancel: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: job.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
-                .foregroundStyle(Theme.accent)
+            Image(systemName: icon).foregroundStyle(Theme.accent)
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(job.name) → \(job.destination)").font(.system(size: 11)).lineLimit(1).truncationMode(.middle)
+                Text("\(job.name) · \(job.from.label) → \(job.to.label):\(job.destination)")
+                    .font(.system(size: 11)).lineLimit(1).truncationMode(.middle).help(job.destination)
                 switch job.state {
                 case .running(let bytes, let total, let speed):
                     if let total, total > 0 {
@@ -437,6 +533,14 @@ private struct TransferRow: View {
         }
     }
 
+    private var icon: String {
+        switch job.direction {
+        case .upload: "arrow.up.circle"
+        case .download: "arrow.down.circle"
+        case .relay: "arrow.left.arrow.right.circle"
+        }
+    }
+
     private func detail(bytes: Int64, total: Int64?, speed: Double) -> String {
         let done = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         let rate = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s"
@@ -447,7 +551,7 @@ private struct TransferRow: View {
 
 // MARK: - Conflicto
 
-private struct ConflictSheet: View {
+struct ConflictSheet: View {
     let job: TransferJob
     let decide: (ConflictDecision) -> Void
     @State private var applyToAll = false
@@ -455,7 +559,7 @@ private struct ConflictSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("«\(job.destinationName)» ya existe").font(.headline)
-            Text("En \(job.destinationDirectory) \(job.direction == .upload ? "del servidor" : "de este Mac") ya hay "
+            Text("En \(job.destinationDirectory) de \(job.to.label) ya hay "
                  + "\(job.isDirectory ? "una carpeta" : "un archivo") con ese nombre.")
                 .foregroundStyle(Theme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)

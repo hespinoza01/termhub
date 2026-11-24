@@ -141,6 +141,9 @@ public enum FileTransfer {
                     try? pipe.fileHandleForReading.close()
                     throw error
                 }
+                // El destino terminó bien (p. ej. `tar -x` paró en la marca de fin): lo que el
+                // origen aún mande (relleno del tar) se descarta para que no falle escribiendo.
+                await drain(pipe.fileHandleForReading)
                 try? pipe.fileHandleForReading.close()
             }
             do {
@@ -149,6 +152,16 @@ public enum FileTransfer {
                 group.cancelAll()
                 while (try? await group.next()) != nil {}
                 throw first.error ?? error
+            }
+        }
+    }
+
+    /// Lee hasta EOF y descarta, en un hilo propio (la lectura bloquea).
+    static func drain(_ handle: FileHandle) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            Thread.detachNewThread {
+                while let data = try? handle.read(upToCount: chunkSize), !data.isEmpty {}
+                continuation.resume()
             }
         }
     }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import TermHubCore
 
@@ -14,19 +15,19 @@ final class SFTPService: ObservableObject {
     @Published private(set) var states: [String: MasterConnection.State] = [:]
     @Published private(set) var jobs: [TransferJob] = []
     @Published var pendingConflict: PendingConflict?
-    /// Avisa cuando un trabajo terminó bien, con la carpeta de destino (para refrescar el panel).
-    var onFinished: ((TransferJob) -> Void)?
+    /// Trabajos que terminaron bien (para refrescar el panel de destino, en SFTP o en una pestaña).
+    let finished = PassthroughSubject<TransferJob, Never>()
     /// Host de TermHub con contraseña: el maestro la toma del Keychain vía askpass.
     var passwordHost: (String) -> ManagedHost? = { _ in nil }
 
     private var connections: [String: MasterConnection] = [:]
     /// Apertura en curso por host: las llamadas concurrentes esperan la misma.
     private var opening: [String: Task<MasterConnection.State, Never>] = [:]
-    /// Host del panel remoto: no se cierra por inactividad mientras está a la vista.
-    var activeHost: String?
+    /// Hosts de los paneles de SFTP: no se cierran por inactividad mientras están a la vista.
+    var activeHosts: Set<String> = []
     private var lastUse: [String: Date] = [:]
-    /// Host remoto de cada trabajo.
-    private var jobHosts: [UUID: String] = [:]
+    /// Conexión de cada pestaña remota abierta (su ControlMaster), para el panel de archivos.
+    private var tabs: [UUID: RemoteFileSystem] = [:]
     private var idleTimer: Timer?
     private(set) var queue: TransferQueue!
     static let idleLimit: TimeInterval = 10 * 60
@@ -35,14 +36,14 @@ final class SFTPService: ObservableObject {
         queue = TransferQueue(operations: .init(
             exists: { [weak self] job, path in
                 guard let self else { return false }
-                return try await self.fileSystem(for: job).exists(path)
+                return try await self.fileSystem(for: job.to).exists(path)
             },
             transfer: { [weak self] job, destination, replace, progress in
                 guard let self else { throw CancellationError() }
                 try await self.transfer(job, to: destination, replace: replace, progress: progress)
             }))
         queue.onChange = { [weak self] in self?.jobs = self?.queue.jobs ?? [] }
-        queue.onFinished = { [weak self] job in self?.onFinished?(job) }
+        queue.onFinished = { [weak self] job in self?.finished.send(job) }
         queue.resolver = { [weak self] job in
             await withCheckedContinuation { continuation in
                 guard let self else { return continuation.resume(returning: ConflictDecision(choice: .skip, applyToAll: false)) }
@@ -102,29 +103,37 @@ final class SFTPService: ObservableObject {
 
     var hasActiveTransfers: Bool { queue.hasActiveTransfers }
 
+    // MARK: Pestañas
+
+    /// La pestaña remota `id` ya tiene conexión: su panel de archivos puede transferir por ella.
+    func register(tab id: UUID, fileSystem: RemoteFileSystem) { tabs[id] = fileSystem }
+    func unregister(tab id: UUID) { tabs[id] = nil }
+
     // MARK: Transferencias
 
-    func upload(_ entries: [FileEntry], to directory: String, on alias: String) {
+    /// Copia `entries` (del extremo `from`) a la carpeta `directory` del extremo `to`.
+    func transfer(_ entries: [FileEntry], from: TransferEndpoint, to: TransferEndpoint, directory: String) {
+        guard from != to, !entries.isEmpty, !directory.isEmpty else { return }
         let jobs = entries.map {
-            TransferJob(direction: .upload, source: $0.path, destinationDirectory: directory, destinationName: $0.name,
+            TransferJob(from: from, to: to, source: $0.path, destinationDirectory: directory, destinationName: $0.name,
                         isDirectory: $0.kind == .directory, total: $0.kind == .directory ? nil : $0.size)
         }
-        enqueue(jobs, alias: alias)
-        // Tamaño de carpetas locales fuera del hilo principal (puede recorrer miles de archivos).
+        queue.enqueue(jobs)
+        // Carpetas: el total llega después (suma local o `du` remoto), para la barra de progreso.
         for job in jobs where job.isDirectory {
-            let source = URL(fileURLWithPath: job.source)
             Task {
-                let size = await Task.detached { FileTransfer.localSize(of: source) }.value
-                queue.setTotal(size, for: job.id)
+                let size: Int64?
+                if from.isLocal {
+                    let source = URL(fileURLWithPath: job.source)
+                    size = await Task.detached { FileTransfer.localSize(of: source) }.value
+                } else if let remote = try? await remote(from) {
+                    size = await FileTransfer.remoteSize(of: job.source, in: remote)
+                } else {
+                    size = nil
+                }
+                if let size { queue.setTotal(size, for: job.id) }
             }
         }
-    }
-
-    func download(_ entries: [FileEntry], from alias: String, to directory: String) {
-        enqueue(entries.map {
-            TransferJob(direction: .download, source: $0.path, destinationDirectory: directory, destinationName: $0.name,
-                        isDirectory: $0.kind == .directory, total: $0.kind == .directory ? nil : $0.size)
-        }, alias: alias)
     }
 
     func cancel(_ id: UUID) { queue.cancel(id) }
@@ -138,46 +147,37 @@ final class SFTPService: ObservableObject {
 
     // MARK: Privado
 
-    private func enqueue(_ new: [TransferJob], alias: String) {
-        for job in new { jobHosts[job.id] = alias }
-        queue.enqueue(new)
-        // Carpetas remotas: el total llega después (du), para la barra de progreso.
-        for job in new where job.direction == .download && job.isDirectory {
-            Task {
-                guard let fs = try? await remoteFileSystem(alias),
-                      let size = await FileTransfer.remoteSize(of: job.source, in: fs) else { return }
-                queue.setTotal(size, for: job.id)
-            }
-        }
+    private func fileSystem(for endpoint: TransferEndpoint) async throws -> any FileSystem {
+        endpoint.isLocal ? LocalFileSystem() : try await remote(endpoint)
     }
 
-    /// Para `exists`: el lado de destino del trabajo.
-    private func fileSystem(for job: TransferJob) async throws -> any FileSystem {
-        switch job.direction {
-        case .download: LocalFileSystem()
-        case .upload: try await remoteFileSystem(host(of: job))
+    private func remote(_ endpoint: TransferEndpoint) async throws -> RemoteFileSystem {
+        switch endpoint {
+        case .local: throw FileSystemError.unavailable
+        case .host(let alias): return try await remoteFileSystem(alias)
+        case .tab(let id, _):
+            guard let fileSystem = tabs[id] else { throw FileSystemError.failed("Se cerró la pestaña de ese servidor.") }
+            return fileSystem
         }
     }
 
     private func transfer(_ job: TransferJob, to destination: String, replace: Bool,
                           progress: @escaping FileTransfer.Progress) async throws {
-        let alias = try host(of: job)
-        let remote = try await remoteFileSystem(alias)
-        lastUse[alias] = Date()
-        defer { lastUse[alias] = Date() }
+        let hosts = [job.from, job.to].compactMap { if case .host(let alias) = $0 { alias } else { nil } }
+        for alias in hosts { lastUse[alias] = Date() }
+        defer { for alias in hosts { lastUse[alias] = Date() } }
         switch job.direction {
         case .upload:
-            try await FileTransfer.upload(URL(fileURLWithPath: job.source), to: remote, path: destination, replace: replace,
-                                          progress: progress)
+            try await FileTransfer.upload(URL(fileURLWithPath: job.source), to: remote(job.to), path: destination,
+                                          replace: replace, progress: progress)
         case .download:
-            try await FileTransfer.download(from: remote, path: job.source, isDirectory: job.isDirectory,
+            try await FileTransfer.download(from: remote(job.from), path: job.source, isDirectory: job.isDirectory,
                                             to: URL(fileURLWithPath: destination), replace: replace, progress: progress)
+        case .relay:
+            try await FileTransfer.relay(from: remote(job.from), path: job.source, isDirectory: job.isDirectory,
+                                         size: job.total, to: remote(job.to), path: destination, replace: replace,
+                                         progress: progress)
         }
-    }
-
-    private func host(of job: TransferJob) throws -> String {
-        guard let alias = jobHosts[job.id] else { throw FileSystemError.unavailable }
-        return alias
     }
 
     private func connection(for alias: String) throws -> MasterConnection {
@@ -197,11 +197,14 @@ final class SFTPService: ObservableObject {
         return connection
     }
 
-    /// Conexiones sin uso por 10 minutos y sin transferencias en curso.
+    /// Conexiones sin uso por 10 minutos, sin transferencias en curso y fuera de los paneles.
     private func closeIdle() {
-        let busy = Set(jobs.filter { !$0.state.isFinished }.compactMap { jobHosts[$0.id] })
+        var busy = Set<String>()
+        for job in jobs where !job.state.isFinished {
+            for case .host(let alias) in [job.from, job.to] { busy.insert(alias) }
+        }
         for (alias, date) in lastUse where Date().timeIntervalSince(date) > Self.idleLimit && !busy.contains(alias)
-            && alias != activeHost {
+            && !activeHosts.contains(alias) {
             disconnect(alias)
             lastUse[alias] = nil
         }
