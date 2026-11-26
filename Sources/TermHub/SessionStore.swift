@@ -410,6 +410,15 @@ final class SessionStore: ObservableObject {
         session.onWrappedCommandExit { [weak self] in
             DispatchQueue.main.async { self?.close(id) }
         }
+        // Panel de archivos de una pestaña remota: sube y baja por su propia conexión.
+        if let remote = fileSystem as? RemoteFileSystem {
+            sftp.register(tab: id, fileSystem: remote)
+            session.explorer.enableTransfers(sftp, endpoint: .tab(id, label: title))
+            session.explorer.showAllTransfers = { [weak self] in
+                self?.section = .sftp
+                self?.selectedTab = .hosts
+            }
+        }
         sessions.append(session)
         selectedTab = .session(session.id)
     }
@@ -422,6 +431,7 @@ final class SessionStore: ObservableObject {
         let current: UUID? = if case let .session(selected) = selectedTab { selected } else { nil }
         let next = selectionAfterClosing(id, in: ids, selected: current)
         sessions.removeAll { $0.id == id }
+        sftp.unregister(tab: id)
         if current == id { selectedTab = next.map(AppTab.session) ?? .hosts }
     }
 
