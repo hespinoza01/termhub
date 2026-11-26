@@ -95,9 +95,13 @@ final class AgentService: ObservableObject {
         // Solo si ssh se ligó a su propia sesión (no un reenvío `ssh -A`).
         if request.boundForAuthentication, PeerTrust.isAppSSH(auditToken: request.peerAuditToken) { return true }
         let previous = confirmationTail
+        // El servidor deja de esperar a los 120 s: una pregunta que llega tarde (detrás de
+        // otra abierta) ya no corresponde a ninguna firma y no se muestra ni se recuerda.
+        let deadline = Date().addingTimeInterval(115)
         let task = Task { @MainActor [weak self] () -> Bool in
             _ = await previous?.value
-            return self?.ask(request) ?? false
+            guard Date() < deadline else { return false }
+            return self?.ask(request, deadline: deadline) ?? false
         }
         confirmationTail = task
         return await task.value
@@ -105,16 +109,23 @@ final class AgentService: ObservableObject {
 
     /// Diálogo Permitir/Rechazar con "Recordar". Un reenvío del agente (`ssh -A` desde un
     /// servidor) siempre pregunta y nunca se recuerda: el servidor no hereda el permiso.
-    private func ask(_ request: SSHAgentServer.SignRequest) -> Bool {
+    private func ask(_ request: SSHAgentServer.SignRequest, deadline: Date) -> Bool {
         let fingerprint = request.key.fingerprint
-        let client = request.forwarded ? nil : request.peerExecutable
+        // Se vuelve a leer el ejecutable al firmar: un proceso que conectó y luego hizo
+        // exec de otro binario no hereda la aprobación de ese otro.
+        let remember = AgentApprovals.canRemember(
+            bound: request.boundForAuthentication, forwarded: request.forwarded,
+            executableAtConnect: request.peerExecutable, executableNow: SSHAgentServer.executablePath(request.peerPID))
+        let client = remember ? request.peerExecutable : nil
         if let client, approvals.isApproved(fingerprint: fingerprint, client: client) { return true }
 
         let alert = NSAlert()
         alert.messageText = "¿Usar la llave «\(request.key.name)»?"
         var info = "\(Self.processDescription(request.peerPID)) pide firmar con ella para autenticarse.\n\n\(fingerprint)"
-        if request.forwarded {
-            info += "\n\nLlega reenviada desde un servidor (ssh -A): esta aprobación no se puede recordar."
+        if request.forwarded || !request.boundForAuthentication {
+            info += "\n\nPuede llegar reenviada desde un servidor (ssh -A): esta aprobación no se puede recordar."
+        } else if client == nil {
+            info += "\n\nEste programa no permite recordar la aprobación."
         }
         alert.informativeText = info
         alert.addButton(withTitle: "Rechazar")
@@ -135,7 +146,7 @@ final class AgentService: ObservableObject {
         alert.accessoryView = row
 
         NSApp.activate()
-        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        guard alert.runModal() == .alertSecondButtonReturn, Date() < deadline else { return false }
         if let client {
             let duration = durations[max(popup.indexOfSelectedItem, 0)]
             UserDefaults.standard.set(duration.rawValue, forKey: Self.durationDefaultsKey)

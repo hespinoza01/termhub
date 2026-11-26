@@ -42,7 +42,11 @@ struct SFTPView: View {
             paneBar(side)
             FilePane(model: model(side), side: side, endpoint: endpoint, hosts: store.hosts.map(\.alias),
                      onChoose: { open(side, key: $0) },
-                     onDropPaths: { from, paths in copy(paths: paths, from: from, to: side) },
+                     onDropPaths: { from, sourceKey, paths in
+                         // El panel de origen pudo cambiar de host mientras se arrastraba.
+                         guard key(from) == sourceKey else { return }
+                         copy(paths: paths, from: from, to: side)
+                     },
                      onDropURLs: { urls in copyLocal(urls, to: side) },
                      onRetry: { open(side, key: key(side)) })
         }
@@ -221,8 +225,8 @@ private struct ConnectionStatus: View {
 
 // MARK: - Panel
 
-/// Prefijo del texto que arrastra un panel remoto: `termhub-sftp:<left|right>` y luego las
-/// rutas, una por línea.
+/// Prefijo del texto que arrastra un panel remoto: `termhub-sftp:<left|right>`, en la línea
+/// siguiente el extremo (`host:<alias>`) y luego las rutas, una por línea.
 private let dragPrefix = "termhub-sftp:"
 
 private struct FilePane: View {
@@ -231,10 +235,17 @@ private struct FilePane: View {
     let endpoint: TransferEndpoint?
     let hosts: [String]
     let onChoose: (String) -> Void
-    let onDropPaths: (PaneSide, [String]) -> Void
+    let onDropPaths: (PaneSide, String, [String]) -> Void
     let onDropURLs: ([URL]) -> Void
     let onRetry: () -> Void
     private var isRemote: Bool { endpoint.map { !$0.isLocal } ?? false }
+    private var endpointKey: String? {
+        switch endpoint {
+        case .local: "local"
+        case .host(let alias): "host:" + alias
+        default: nil
+        }
+    }
     @State private var creatingFolder = false
     @State private var renaming: FileEntry?
     @State private var newName = ""
@@ -397,7 +408,8 @@ private struct FilePane: View {
     private func dragProvider(for entry: FileEntry) -> NSItemProvider {
         let paths = model.selection.contains(entry.path) ? model.selectedEntries.map(\.path) : [entry.path]
         if isRemote {
-            return NSItemProvider(object: (dragPrefix + side.rawValue + "\n" + paths.joined(separator: "\n")) as NSString)
+            let header = dragPrefix + side.rawValue + "\n" + (endpointKey ?? "") + "\n"
+            return NSItemProvider(object: (header + paths.joined(separator: "\n")) as NSString)
         }
         return NSItemProvider(object: URL(fileURLWithPath: entry.path) as NSURL)
     }
@@ -425,8 +437,9 @@ private struct FilePane: View {
         _ = provider.loadObject(ofClass: NSString.self) { object, _ in
             guard let text = object as? String, text.hasPrefix(dragPrefix) else { return }
             var lines = text.dropFirst(dragPrefix.count).split(separator: "\n").map(String.init)
-            guard !lines.isEmpty, let from = PaneSide(rawValue: lines.removeFirst()) else { return }
-            Task { @MainActor in onDropPaths(from, lines) }
+            guard lines.count >= 2, let from = PaneSide(rawValue: lines.removeFirst()) else { return }
+            let sourceKey = lines.removeFirst()
+            Task { @MainActor in onDropPaths(from, sourceKey, lines) }
         }
         return true
     }

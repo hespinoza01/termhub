@@ -43,10 +43,11 @@ private struct ConflictPresenter: ViewModifier {
     @ObservedObject var sftp: SFTPService
 
     func body(content: Content) -> some View {
-        content.sheet(item: $sftp.pendingConflict, onDismiss: {
-            // Cerrada sin responder: se salta, para no dejar la cola detenida.
-            if sftp.pendingConflict != nil { sftp.resolveConflict(.init(choice: .skip, applyToAll: false)) }
-        }) { pending in
+        // Binding propio: si la hoja se cierra sin responder (Esc), SwiftUI pone `nil` y eso
+        // se traduce en "saltar"; así la pregunta pendiente se responde y la cola sigue.
+        content.sheet(item: Binding(get: { sftp.pendingConflict }, set: { value in
+            if value == nil, sftp.pendingConflict != nil { sftp.resolveConflict(.init(choice: .skip, applyToAll: false)) }
+        })) { pending in
             ConflictSheet(job: pending.job) { sftp.resolveConflict($0) }
         }
     }

@@ -49,6 +49,23 @@ public final class AgentApprovals: @unchecked Sendable {
         self.now = now
     }
 
+    /// Intérpretes y shells: aprobarlos cubriría cualquier script que corran.
+    static let interpreters: Set<String> = [
+        "sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "env", "osascript", "perl", "ruby", "node",
+        "deno", "bun", "php", "lua", "tclsh", "expect",
+    ]
+
+    /// ¿Se puede recordar (o usar lo recordado) para esta conexión? Solo si ssh ligó la
+    /// conexión a su propia sesión (`session-bind`, sin reenvío): un `ssh -A` cuyo cliente
+    /// remoto omite el bind llega por el mismo `/usr/bin/ssh` local y no debe heredar el
+    /// permiso. Tampoco para intérpretes, ni si el ejecutable cambió desde que conectó.
+    public static func canRemember(bound: Bool, forwarded: Bool, executableAtConnect: String?,
+                                   executableNow: String?) -> Bool {
+        guard bound, !forwarded, let executable = executableAtConnect, executable == executableNow else { return false }
+        let name = (executable as NSString).lastPathComponent.lowercased()
+        return !interpreters.contains(name) && !name.hasPrefix("python")
+    }
+
     /// ¿Hay una aprobación vigente para esta llave y este programa?
     public func isApproved(fingerprint: String, client: String) -> Bool {
         lock.withLock {

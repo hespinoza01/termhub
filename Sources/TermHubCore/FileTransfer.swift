@@ -104,9 +104,46 @@ public enum FileTransfer {
             }
         } else {
             guard let size else { throw FileSystemError.failed("No se conoce el tamaño de \(path).") }
+            try await relayFile(from: source, path: path, size: size, to: destination, path: target, replace: replace,
+                                progress: progress)
+        }
+    }
+
+    /// Archivo entre servidores, en dos llamadas como las carpetas: primero se recibe en un
+    /// temporal nombrado por el cliente; el `mv` al destino corre solo si las dos mitades
+    /// terminaron bien. Así un origen que falla (o un archivo de 0 bytes cuyo origen no se
+    /// pudo leer) nunca reemplaza el destino.
+    static func relayFile(from source: RemoteFileSystem, path: String, size: Int64, to destination: RemoteFileSystem,
+                          path target: String, replace: Bool, progress: @escaping Progress) async throws {
+        let quotedTarget = RemoteFileSystem.quoted(target)
+        let staging = FilePaths.join(FilePaths.parent(target), ".termhub-up-\(UUID().uuidString.lowercased())")
+        let t = RemoteFileSystem.quoted(staging)
+        let guardExisting = guardExisting(target, replace: replace)
+        let receive = """
+            \(guardExisting)
+            [ -d \(quotedTarget) ] && [ ! -L \(quotedTarget) ] && exit \(RemoteFileSystem.Exit.isDirectory)
+            ( umask 077; cat > \(t) ) || { rm -f -- \(t); exit 1; }
+            [ "$(wc -c < \(t) | tr -d ' ')" -eq \(size) ] || { rm -f -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
+            """
+        do {
             try await pipe(from: source, script: sendFileScript(path), paths: [path],
-                           to: destination, script: receiveFileScript(target, size: size, replace: replace), paths: [target],
-                           progress: progress)
+                           to: destination, script: receive, paths: [target, staging], progress: progress)
+            try Task.checkCancellation()
+            let commit = """
+                [ -f \(t) ] || exit \(RemoteFileSystem.Exit.incomplete)
+                \(replace ? "[ -L \(quotedTarget) ] && rm -f -- \(quotedTarget)" : guardExisting)
+                m=$(umask); chmod "$(printf %o $(( 0666 & ~m )))" \(t)
+                mv -f -- \(t) \(quotedTarget) || exit 1
+                """
+            let arguments = try destination.sshArguments(commit, paths: [target, staging])
+            let result = try await RemoteFileSystem.execute("/usr/bin/ssh", arguments: arguments, input: Data(), timeout: 120)
+            guard result.status == 0 else {
+                throw RemoteFileSystem.error(status: result.status,
+                                             stderr: String(decoding: result.stderr, as: UTF8.self), path: target)
+            }
+        } catch {
+            await removeRemote(staging, in: destination)
+            throw error
         }
     }
 
@@ -124,8 +161,9 @@ public enum FileTransfer {
                     try await stream(source, script: sourceScript, paths: sourcePaths, sink: pipe.fileHandleForWriting,
                                      direction: .download, progress: { _ in })
                 } catch {
+                    // Sin cerrar la escritura: un EOF "limpio" haría creer al destino que
+                    // llegó todo. Se cierra después de cancelar al destino (abajo).
                     first.record(error)
-                    try? pipe.fileHandleForWriting.close()
                     throw error
                 }
                 // Fin del origen: el destino ve EOF y termina.
@@ -147,9 +185,13 @@ public enum FileTransfer {
                 try? pipe.fileHandleForReading.close()
             }
             do {
-                try await group.waitForAll()
+                // `next()` y no `waitForAll()`: este último espera a que terminen todas antes de
+                // relanzar, y el destino seguiría esperando datos de un origen que ya falló.
+                while try await group.next() != nil {}
             } catch {
                 group.cancelAll()
+                // El destino ya está cancelado: ahora sí se libera su lectura.
+                try? pipe.fileHandleForWriting.close()
                 while (try? await group.next()) != nil {}
                 throw first.error ?? error
             }
@@ -218,7 +260,8 @@ public enum FileTransfer {
             """
     }
 
-    /// En dos llamadas: la primera (`send`) solo extrae en un temporal del servidor; la
+    /// En dos llamadas: la primera (`send`) solo extrae en un temporal del servidor (sin
+    /// dueños del tar, `-o`, ni bits setuid/setgid: el tar puede venir de otro servidor); la
     /// segunda, solo si `send` terminó bien, reemplaza el destino. Un tar cortado justo entre
     /// dos entradas parece completo: nunca debe llegar al destino.
     /// `send(extract, paths)` corre el script `extract` alimentándolo con el tar de `name`.
@@ -235,7 +278,8 @@ public enum FileTransfer {
             \(guardExisting)
             mkdir -m 700 -- \(t) || exit 1
             trap 'rm -rf -- \(t); exit 1' HUP INT TERM
-            tar -xf - -C \(t) || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
+            tar -xof - -C \(t) || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
+            chmod -R ug-s \(t) 2>/dev/null
             [ -d \(t)/\(quotedName) ] || { rm -rf -- \(t); exit \(RemoteFileSystem.Exit.incomplete); }
             """
         do {

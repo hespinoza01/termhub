@@ -54,4 +54,20 @@ import Testing
         approvals.clearAll()
         #expect(approvals.count == 0)
     }
+
+    @Test func remembersOnlyBoundDirectConnections() {
+        func can(bound: Bool = true, forwarded: Bool = false, at: String? = "/usr/bin/ssh", now: String? = "/usr/bin/ssh") -> Bool {
+            AgentApprovals.canRemember(bound: bound, forwarded: forwarded, executableAtConnect: at, executableNow: now)
+        }
+        #expect(can())
+        // ssh -A cuyo cliente remoto no manda session-bind: llega por el ssh local sin bind.
+        #expect(!can(bound: false))
+        #expect(!can(forwarded: true))
+        #expect(!can(at: nil))
+        // exec de otro binario después de conectar.
+        #expect(!can(now: "/tmp/otro"))
+        #expect(!can(at: "/bin/zsh", now: "/bin/zsh"))
+        #expect(!can(at: "/usr/bin/python3", now: "/usr/bin/python3"))
+        #expect(can(at: "/opt/homebrew/bin/ssh", now: "/opt/homebrew/bin/ssh"))
+    }
 }

@@ -361,7 +361,7 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     /// Ruta del ejecutable de `pid` (`proc_pidpath`).
-    static func executablePath(_ pid: pid_t) -> String? {
+    public static func executablePath(_ pid: pid_t) -> String? {
         guard pid > 0 else { return nil }
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))

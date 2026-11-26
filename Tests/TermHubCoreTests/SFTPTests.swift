@@ -238,6 +238,19 @@ extension SFTPIntegrationTests {
             #expect(error == .notFound(a.appendingPathComponent("no-existe").path), "\(error)")
         }
 
+        // Origen de 0 bytes que no se puede leer, con reemplazo: el destino no se toca.
+        let unreadable = a.appendingPathComponent("vacio.txt")
+        try Data().write(to: unreadable)
+        chmod(unreadable.path, 0)
+        defer { chmod(unreadable.path, 0o644) }
+        do {
+            try await FileTransfer.relay(from: f.remote, path: unreadable.path, isDirectory: false, size: 0,
+                                         to: f.remote, path: FilePaths.join(b.path, "nota.txt"), replace: true) { _ in }
+            Issue.record("debía fallar")
+        } catch {}
+        #expect(try String(contentsOf: b.appendingPathComponent("nota.txt"), encoding: .utf8) == "viejo")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: b.path) == ["nota.txt"])
+
         // Cancelar a mitad: no quedan temporales en el destino.
         let big = a.appendingPathComponent("grande.bin")
         try randomFile(big, bytes: 64 * 1024 * 1024)

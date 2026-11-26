@@ -175,7 +175,9 @@ struct FileExplorerView: View {
     }
 
     private func upload(_ providers: [NSItemProvider], to directory: String?) -> Bool {
-        guard model.canTransfer else { return false }
+        // La carpeta se fija al soltar: si la terminal cambia de cwd mientras se leen los
+        // archivos, no deben ir a otra parte.
+        guard model.canTransfer, let directory = directory ?? model.directory else { return false }
         let files = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
         guard !files.isEmpty else { return false }
         Task {
