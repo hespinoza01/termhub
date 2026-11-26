@@ -68,6 +68,7 @@ import Testing
         #expect(!can(now: "/tmp/otro"))
         #expect(!can(at: "/bin/zsh", now: "/bin/zsh"))
         #expect(!can(at: "/usr/bin/python3", now: "/usr/bin/python3"))
+        #expect(!can(at: "/usr/bin/perl5.34", now: "/usr/bin/perl5.34"))
         #expect(can(at: "/opt/homebrew/bin/ssh", now: "/opt/homebrew/bin/ssh"))
     }
 }

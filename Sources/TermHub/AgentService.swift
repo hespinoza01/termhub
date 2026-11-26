@@ -122,10 +122,10 @@ final class AgentService: ObservableObject {
         let alert = NSAlert()
         alert.messageText = "¿Usar la llave «\(request.key.name)»?"
         var info = "\(Self.processDescription(request.peerPID)) pide firmar con ella para autenticarse.\n\n\(fingerprint)"
-        if request.forwarded || !request.boundForAuthentication {
-            info += "\n\nPuede llegar reenviada desde un servidor (ssh -A): esta aprobación no se puede recordar."
+        if request.forwarded {
+            info += "\n\nLlega reenviada desde un servidor (ssh -A): esta aprobación no se puede recordar."
         } else if client == nil {
-            info += "\n\nEste programa no permite recordar la aprobación."
+            info += "\n\nSolo se puede recordar para ssh conectado directo desde este Mac."
         }
         alert.informativeText = info
         alert.addButton(withTitle: "Rechazar")
