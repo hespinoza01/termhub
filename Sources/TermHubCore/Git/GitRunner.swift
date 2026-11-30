@@ -63,8 +63,10 @@ public struct LocalGitRunner: GitRunner {
 
     public func run(_ arguments: [String], in directory: String, input: Data?, timeout: TimeInterval) async throws -> Data {
         let argv = GitEnvironment.variables + ["/usr/bin/git", "-C", directory] + arguments
-        let result = try await RemoteFileSystem.execute("/usr/bin/env", arguments: argv, input: input ?? Data(),
-                                                        timeout: timeout)
+        // Sin terminal de control: un ssh viejo (< 8.4, ignora SSH_ASKPASS_REQUIRE) no puede
+        // pedir la passphrase en /dev/tty aunque TermHub se haya abierto desde una terminal.
+        let result = try await DetachedProcess.run("/usr/bin/env", arguments: argv, input: input ?? Data(),
+                                                   timeout: timeout)
         guard result.status == 0 else {
             let error = GitEnvironment.error(status: result.status, stderr: result.stderr)
             if error.message.contains("xcrun: error") || error.message.contains("no developer tools") {
