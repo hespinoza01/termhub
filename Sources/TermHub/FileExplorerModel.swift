@@ -21,7 +21,11 @@ final class FileExplorerModel: ObservableObject {
     /// Navegar a mano pausa el seguimiento hasta que se pida retomarlo.
     @Published private(set) var followsTerminal = true
     @Published var showHidden = UserDefaults.standard.bool(forKey: "explorerShowHidden") {
-        didSet { UserDefaults.standard.set(showHidden, forKey: "explorerShowHidden") }
+        didSet {
+            UserDefaults.standard.set(showHidden, forKey: "explorerShowHidden")
+            // La búsqueda se hizo con el otro criterio de ocultos.
+            if searchResults != nil || isSearching { clearSearch() }
+        }
     }
     @Published var selection: FileEntry.ID?
 
@@ -82,8 +86,12 @@ final class FileExplorerModel: ObservableObject {
         return nil
     }
 
+    /// Lo que se lista: sin ocultos (salvo que se pidan) y filtrado por nombre.
     var visibleEntries: [FileEntry] {
-        showHidden ? entries : entries.filter { !$0.isHidden }
+        let needle = filter.trimmingCharacters(in: .whitespaces)
+        return entries.filter {
+            (showHidden || !$0.isHidden) && (needle.isEmpty || $0.name.localizedCaseInsensitiveContains(needle))
+        }
     }
 
     /// Al mostrarse se pone al día con la terminal; si aún no dijo dónde está, el home.
@@ -187,6 +195,7 @@ final class FileExplorerModel: ObservableObject {
                 let listed = try await fileSystem.list(path)
                 // Una carga vieja que termina tarde no pisa a una más nueva.
                 guard generation == self.generation else { return }
+                if self.directory != path { self.filter = "" }
                 self.directory = path
                 self.entries = listed
                 self.error = nil
@@ -194,6 +203,7 @@ final class FileExplorerModel: ObservableObject {
                 if let selection = self.selection, !listed.contains(where: { $0.id == selection }) { self.selection = nil }
             } catch {
                 guard generation == self.generation else { return }
+                if self.directory != path { self.filter = "" }
                 self.directory = path
                 self.entries = []
                 self.handle(error) { [weak self] in self?.load(path) }
@@ -298,6 +308,236 @@ final class FileExplorerModel: ObservableObject {
         DispatchQueue.main.async { [weak terminal] in
             _ = terminal?.attachedPlatformView?.acquireProgrammaticFocus()
         }
+    }
+
+    // MARK: - Filtro y búsqueda
+
+    /// Filtra al instante la carpeta a la vista; vacío también cierra la búsqueda.
+    @Published var filter = "" {
+        // Los resultados son de la consulta anterior: se cierran hasta volver a buscar.
+        didSet { if filter != oldValue, searchResults != nil || isSearching { clearSearch() } }
+    }
+    /// Resultados de "Buscar en subcarpetas" (`nil`: se muestra la carpeta).
+    @Published private(set) var searchResults: [FileEntry]?
+    @Published private(set) var isSearching = false
+    @Published private(set) var searchTruncated = false
+    private var searchTask: Task<Void, Never>?
+    static let searchLimit = 500
+
+    /// Busca `filter` por nombre en la carpeta y sus subcarpetas (en ssh, en el servidor).
+    func searchSubfolders() {
+        let query = filter.trimmingCharacters(in: .whitespaces)
+        guard let fileSystem, let directory, !query.isEmpty else { return }
+        searchTask?.cancel()
+        isSearching = true
+        let includeHidden = showHidden
+        searchTask = Task { [weak self] in
+            do {
+                let result = try await fileSystem.search(in: directory, matching: query, includeHidden: includeHidden,
+                                                         limit: Self.searchLimit)
+                guard !Task.isCancelled, let self, self.directory == directory else { return }
+                searchResults = result.entries.sorted {
+                    $0.path.localizedStandardCompare($1.path) == .orderedAscending
+                }
+                searchTruncated = result.truncated
+                isSearching = false
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                isSearching = false
+                operationError = Self.message(for: error)
+            }
+        }
+    }
+
+    func clearSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        searchResults = nil
+        isSearching = false
+        searchTruncated = false
+    }
+
+    /// Carpeta de un resultado, relativa a la carpeta donde se buscó ("" si está ahí mismo).
+    func searchFolder(of entry: FileEntry) -> String {
+        guard let directory else { return "" }
+        let relative = FilePaths.relative(FilePaths.parent(entry.path), to: directory)
+        return relative == "." ? "" : relative
+    }
+
+    // MARK: - Operaciones de archivos
+
+    struct Clipboard: Equatable {
+        let entries: [FileEntry]
+        let cut: Bool
+    }
+
+    /// Copiar/Cortar de esta pestaña (mismo sistema de archivos).
+    @Published private(set) var clipboard: Clipboard?
+    /// Error de la última operación (banner arriba de la lista).
+    @Published var operationError: String?
+    @Published private(set) var isWorking = false
+    private var homeDirectory: String?
+
+    func copyItems(_ entries: [FileEntry]) {
+        guard !entries.isEmpty else { return }
+        clipboard = Clipboard(entries: entries, cut: false)
+        notice = entries.count == 1 ? "«\(entries[0].name)» copiado." : "\(entries.count) elementos copiados."
+    }
+
+    func cutItems(_ entries: [FileEntry]) {
+        guard !entries.isEmpty else { return }
+        clipboard = Clipboard(entries: entries, cut: true)
+        notice = entries.count == 1 ? "«\(entries[0].name)» cortado: pégalo en otra carpeta." : "\(entries.count) elementos cortados."
+    }
+
+    /// Pega en `target` (por defecto, la carpeta a la vista). Si el nombre ya existe ahí, se
+    /// pega como "nombre copia". Lo cortado se mueve y el portapapeles queda vacío.
+    func paste(into target: String? = nil) {
+        guard let clipboard, let fileSystem, let destination = target ?? directory else { return }
+        // Lo cortado se suelta aunque falle a medias: lo ya movido no existe en su origen.
+        if clipboard.cut { self.clipboard = nil }
+        perform { [weak self] in
+            var existing = Set(try await fileSystem.list(destination).map(\.name))
+            var last: String?
+            for entry in clipboard.entries {
+                if clipboard.cut, FilePaths.normalized(FilePaths.parent(entry.path)) == FilePaths.normalized(destination) {
+                    continue
+                }
+                let name = existing.contains(entry.name)
+                    ? FileNaming.copyName(for: entry.name, isDirectory: entry.kind == .directory && !entry.isSymlink,
+                                          existing: existing)
+                    : entry.name
+                let path = FilePaths.join(destination, name)
+                if clipboard.cut {
+                    try await fileSystem.rename(entry.path, to: path)
+                    await self?.editorLost(entry.path)
+                } else {
+                    try await fileSystem.copy(entry.path, to: path)
+                }
+                existing.insert(name)
+                last = path
+            }
+            return last
+        }
+    }
+
+    /// Crea un archivo vacío en `directory` (por defecto, la carpeta a la vista) y lo abre.
+    func newFile(named name: String, in directory: String? = nil) {
+        guard let fileSystem, let parent = directory ?? self.directory, validate(name) else { return }
+        let path = FilePaths.join(parent, name)
+        perform { [weak self] in
+            try await fileSystem.createFile(path)
+            await self?.editor.open(FileEntry(name: name, path: path, kind: .file))
+            return path
+        }
+    }
+
+    func newFolder(named name: String, in directory: String? = nil) {
+        guard let fileSystem, let parent = directory ?? self.directory, validate(name) else { return }
+        let path = FilePaths.join(parent, name)
+        perform {
+            try await fileSystem.makeDirectory(path)
+            return path
+        }
+    }
+
+    func rename(_ entry: FileEntry, to name: String) {
+        guard let fileSystem, validate(name), name != entry.name else { return }
+        let path = FilePaths.join(FilePaths.parent(entry.path), name)
+        perform { [weak self] in
+            try await fileSystem.rename(entry.path, to: path)
+            await self?.editorLost(entry.path)
+            return path
+        }
+    }
+
+    /// Copia junto al original: "nombre copia", "nombre copia 2"…
+    func duplicate(_ entry: FileEntry) {
+        guard let fileSystem else { return }
+        let parent = FilePaths.parent(entry.path)
+        perform {
+            let existing = Set(try await fileSystem.list(parent).map(\.name))
+            let name = FileNaming.copyName(for: entry.name, isDirectory: entry.kind == .directory && !entry.isSymlink,
+                                           existing: existing)
+            let path = FilePaths.join(parent, name)
+            try await fileSystem.copy(entry.path, to: path)
+            return path
+        }
+    }
+
+    /// La vista ya pidió confirmación. Una carpeta se borra con todo su contenido; un enlace,
+    /// nunca lo que apunta. Ni `/`, ni el home, ni una carpeta que lo contenga.
+    func delete(_ entry: FileEntry) {
+        guard let fileSystem else { return }
+        perform { [weak self] in
+            let home: String
+            if let cached = await self?.homeDirectory {
+                home = cached
+            } else {
+                home = try await fileSystem.home()
+                await MainActor.run { self?.homeDirectory = home }
+            }
+            guard !FilePaths.isProtectedFromDeletion(entry.path, home: home) else {
+                throw FileSystemError.failed("TermHub no borra /, tu carpeta home ni las que la contienen.")
+            }
+            try await fileSystem.delete(entry.path, recursive: entry.kind == .directory && !entry.isSymlink)
+            await self?.editorLost(entry.path)
+            await MainActor.run {
+                // Lo copiado ya no existe si era esto o estaba adentro.
+                let gone = self?.clipboard?.entries.contains {
+                    $0.path == entry.path || $0.path.hasPrefix(entry.path + "/")
+                } == true
+                if gone { self?.clipboard = nil }
+            }
+            return nil
+        }
+    }
+
+    private func validate(_ name: String) -> Bool {
+        guard FilePaths.isValidName(name) else {
+            operationError = "Nombre inválido: sin / ni caracteres de control."
+            return false
+        }
+        return true
+    }
+
+    /// Corre una operación (una a la vez), recarga la carpeta y selecciona lo que devuelva.
+    private func perform(_ operation: @escaping @Sendable () async throws -> String?) {
+        guard !isWorking else {
+            notice = "Espera a que termine la operación en curso."
+            return
+        }
+        isWorking = true
+        operationError = nil
+        Task {
+            defer { isWorking = false }
+            do {
+                let created = try await operation()
+                if let created, FilePaths.parent(created) == directory.map(FilePaths.normalized) {
+                    selection = created
+                }
+                if searchResults != nil { searchSubfolders() }
+            } catch {
+                operationError = Self.message(for: error)
+            }
+            refresh()
+        }
+    }
+
+    /// El archivo abierto en el editor (o la carpeta que lo contiene) se borró o se movió:
+    /// sin cambios se cierra; con cambios queda abierto y se avisa.
+    private func editorLost(_ path: String) {
+        guard let open = editor.document?.path,
+              open == path || open.hasPrefix(path.hasSuffix("/") ? path : path + "/") else { return }
+        if editor.isDirty {
+            notice = "«\(FilePaths.components(open).last ?? open)» se movió o borró; guardar lo recreará en su ruta original."
+        } else {
+            editor.close()
+        }
+    }
+
+    private static func message(for error: Error) -> String {
+        (error as? FileSystemError)?.message ?? error.localizedDescription
     }
 
     // MARK: - Transferencias (pestañas remotas)
