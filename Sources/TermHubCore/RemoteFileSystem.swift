@@ -260,19 +260,39 @@ public struct RemoteFileSystem: FileSystem {
     }
 
     /// `cp -RP`: recursivo sin seguir enlaces (GNU y BSD); `-p` conserva modo y fechas. A un
-    /// temporal junto al destino y `mv` al final, solo si el destino sigue libre.
+    /// temporal junto al destino (que se borra al salir por cualquier motivo) y al final se
+    /// publica sin pisar: un archivo con `ln` (falla si el destino existe); una carpeta con
+    /// `mv`, y si el destino apareció como carpeta entre medio (mv la metería adentro), se
+    /// deshace y se reporta que existe.
     static func copyScript(_ path: String, to destination: String) -> String {
         let (p, d) = (quoted(path), quoted(destination))
-        let temporary = quoted(FilePaths.join(FilePaths.parent(destination),
-                                              ".\(FilePaths.components(destination).last ?? "copia").termhub-copy"))
+        let temporary = quoted(FilePaths.join(FilePaths.parent(destination), temporaryName(for: destination)))
         return """
             [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
             { [ -e \(d) ] || [ -L \(d) ]; } && exit \(Exit.exists)
             t=\(temporary).$$
-            cp -RPp -- \(p) "$t" || { rm -rf -- "$t"; exit 1; }
-            { [ -e \(d) ] || [ -L \(d) ]; } && { rm -rf -- "$t"; exit \(Exit.exists); }
-            mv -- "$t" \(d) || { rm -rf -- "$t"; exit 1; }
+            cleanup() { [ -e "$t" ] || [ -L "$t" ] || return 0; chmod -R u+w -- "$t" 2>/dev/null; rm -rf -- "$t"; }
+            trap cleanup EXIT
+            trap 'exit 1' HUP INT TERM
+            cp -RPp -- \(p) "$t" || exit 1
+            { [ -e \(d) ] || [ -L \(d) ]; } && exit \(Exit.exists)
+            if [ -d "$t" ] && [ ! -L "$t" ]; then
+              mv -- "$t" \(d) || exit 1
+              n=${t##*/}
+              if [ -e \(d)/"$n" ] || [ -L \(d)/"$n" ]; then mv -- \(d)/"$n" "$t"; exit \(Exit.exists); fi
+            elif ln -- "$t" \(d) 2>/dev/null; then
+              rm -f -- "$t"
+            else
+              { [ -e \(d) ] || [ -L \(d) ]; } && exit \(Exit.exists)
+              # Sin enlaces duros (enlace simbólico, FAT, algunos FUSE): mv tras el chequeo.
+              mv -- "$t" \(d) || exit 1
+            fi
             """
+    }
+
+    /// Nombre del temporal de una copia: oculto y acotado (NAME_MAX = 255 con el sufijo).
+    static func temporaryName(for destination: String) -> String {
+        ".\((FilePaths.components(destination).last ?? "copia").prefix(100)).termhub-copy"
     }
 
     /// `find -iname` con la consulta como texto literal (comodines escapados). `find` corta
@@ -307,6 +327,9 @@ public struct RemoteFileSystem: FileSystem {
         output.split(separator: "\n").compactMap { line -> FileEntry? in
             guard line.count > 4, line.dropFirst().hasPrefix("/./") else { return nil }
             let relative = String(line.dropFirst(4))
+            // Un nombre con salto de línea en el servidor podría fabricar una línea: nunca
+            // se acepta una ruta que salga de la carpeta.
+            guard !relative.split(separator: "/").contains("..") else { return nil }
             let name = FilePaths.components(relative).last ?? relative
             let kind: FileEntry.Kind = switch line.first {
             case "d": .directory

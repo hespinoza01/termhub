@@ -76,6 +76,24 @@ enum FileOperationScenario {
             try await fs.copy(FilePaths.join(root, "no-existe"), to: FilePaths.join(root, "destino"))
         }
         #expect(try names(root) == ["carpeta", "carpeta copia", "it's nuevo copia.txt", "it's nuevo.txt"])
+
+        // Falla a mitad (un archivo ilegible): ni destino ni temporal sueltos.
+        let broken = FilePaths.join(root, "rota")
+        try FileManager.default.createDirectory(atPath: broken, withIntermediateDirectories: true)
+        try write("a", FilePaths.join(broken, "a.txt"))
+        try write("secreto", FilePaths.join(broken, "secreto.txt"))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: FilePaths.join(broken, "secreto.txt"))
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644],
+                                                      ofItemAtPath: FilePaths.join(broken, "secreto.txt")) }
+        await #expect(throws: (any Error).self) { try await fs.copy(broken, to: FilePaths.join(root, "rota copia")) }
+        #expect(try names(root) == ["carpeta", "carpeta copia", "it's nuevo copia.txt", "it's nuevo.txt", "rota"])
+
+        // Nombre largo (240): el temporal no debe pasar de NAME_MAX.
+        let long = FilePaths.join(root, String(repeating: "n", count: 236) + ".txt")
+        try write("largo", long)
+        let longCopy = FilePaths.join(root, String(repeating: "m", count: 236) + ".txt")
+        try await fs.copy(long, to: longCopy)
+        #expect(try read(longCopy) == "largo")
     }
 
     static func search(_ fs: any FileSystem, root: String) async throws {

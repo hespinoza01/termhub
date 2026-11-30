@@ -21,7 +21,11 @@ final class FileExplorerModel: ObservableObject {
     /// Navegar a mano pausa el seguimiento hasta que se pida retomarlo.
     @Published private(set) var followsTerminal = true
     @Published var showHidden = UserDefaults.standard.bool(forKey: "explorerShowHidden") {
-        didSet { UserDefaults.standard.set(showHidden, forKey: "explorerShowHidden") }
+        didSet {
+            UserDefaults.standard.set(showHidden, forKey: "explorerShowHidden")
+            // La búsqueda se hizo con el otro criterio de ocultos.
+            if searchResults != nil || isSearching { clearSearch() }
+        }
     }
     @Published var selection: FileEntry.ID?
 
@@ -310,7 +314,8 @@ final class FileExplorerModel: ObservableObject {
 
     /// Filtra al instante la carpeta a la vista; vacío también cierra la búsqueda.
     @Published var filter = "" {
-        didSet { if filter.trimmingCharacters(in: .whitespaces).isEmpty { clearSearch() } }
+        // Los resultados son de la consulta anterior: se cierran hasta volver a buscar.
+        didSet { if filter != oldValue, searchResults != nil || isSearching { clearSearch() } }
     }
     /// Resultados de "Buscar en subcarpetas" (`nil`: se muestra la carpeta).
     @Published private(set) var searchResults: [FileEntry]?
@@ -389,6 +394,8 @@ final class FileExplorerModel: ObservableObject {
     /// pega como "nombre copia". Lo cortado se mueve y el portapapeles queda vacío.
     func paste(into target: String? = nil) {
         guard let clipboard, let fileSystem, let destination = target ?? directory else { return }
+        // Lo cortado se suelta aunque falle a medias: lo ya movido no existe en su origen.
+        if clipboard.cut { self.clipboard = nil }
         perform { [weak self] in
             var existing = Set(try await fileSystem.list(destination).map(\.name))
             var last: String?
@@ -410,7 +417,6 @@ final class FileExplorerModel: ObservableObject {
                 existing.insert(name)
                 last = path
             }
-            if clipboard.cut { await MainActor.run { self?.clipboard = nil } }
             return last
         }
     }
@@ -477,7 +483,11 @@ final class FileExplorerModel: ObservableObject {
             try await fileSystem.delete(entry.path, recursive: entry.kind == .directory && !entry.isSymlink)
             await self?.editorLost(entry.path)
             await MainActor.run {
-                if self?.clipboard?.entries.contains(where: { $0.path == entry.path }) == true { self?.clipboard = nil }
+                // Lo copiado ya no existe si era esto o estaba adentro.
+                let gone = self?.clipboard?.entries.contains {
+                    $0.path == entry.path || $0.path.hasPrefix(entry.path + "/")
+                } == true
+                if gone { self?.clipboard = nil }
             }
             return nil
         }
@@ -493,7 +503,10 @@ final class FileExplorerModel: ObservableObject {
 
     /// Corre una operación (una a la vez), recarga la carpeta y selecciona lo que devuelva.
     private func perform(_ operation: @escaping @Sendable () async throws -> String?) {
-        guard !isWorking else { return }
+        guard !isWorking else {
+            notice = "Espera a que termine la operación en curso."
+            return
+        }
         isWorking = true
         operationError = nil
         Task {

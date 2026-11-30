@@ -125,8 +125,9 @@ public struct LocalFileSystem: FileSystem {
         guard try await !exists(destination) else { throw FileSystemError.alreadyExists(destination) }
         // Temporal oculto junto al destino y rename sin pisar: una copia a medias (sin
         // espacio, sin permiso) nunca queda con el nombre final.
-        let temporary = FilePaths.join(FilePaths.parent(destination),
-                                       ".\(FilePaths.components(destination).last ?? "copia").termhub-\(UUID().uuidString.prefix(8))")
+        // Nombre acotado: con un nombre largo, el sufijo no debe pasar de NAME_MAX (255).
+        let base = (FilePaths.components(destination).last ?? "copia").prefix(100)
+        let temporary = FilePaths.join(FilePaths.parent(destination), ".\(base).termhub-\(UUID().uuidString.prefix(8))")
         do {
             // copyItem copia los enlaces como enlaces (no sigue el destino).
             try fileManager.copyItem(atPath: path, toPath: temporary)
