@@ -118,7 +118,7 @@ final class EditorModel: ObservableObject {
     }
 
     /// Muestra los cambios de un archivo; `load` calcula el diff (git + lectura del archivo).
-    func openDiff(path: String, subtitle: String, canOpenFile: Bool, load: @escaping () async throws -> DiffResult) {
+    func openDiff(path: String, subtitle: String, canOpenFile: Bool, load: @escaping @Sendable () async throws -> DiffResult) {
         guard confirmDiscard(action: "ver los cambios") else { return }
         generation += 1
         let request = generation
@@ -131,7 +131,8 @@ final class EditorModel: ObservableObject {
         Task {
             defer { if request == generation { isBusy = false } }
             do {
-                let result = try await load()
+                // Fuera del hilo principal: el diff de un archivo grande puede tardar.
+                let result = try await Task.detached { try await load() }.value
                 guard request == generation else { return }
                 diff = DiffContent(path: path, subtitle: subtitle, canOpenFile: canOpenFile, result: result)
             } catch {

@@ -186,6 +186,18 @@ import Testing
         #expect(try String(contentsOf: dir.appendingPathComponent("a.txt"), encoding: .utf8) == "uno\n")
         #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("-raro.txt").path))
         #expect(try await repo.status().files.isEmpty)
+
+        // Nombres con comodines son literales: descartar `*.txt` no toca `b.txt`.
+        try Data("x".utf8).write(to: dir.appendingPathComponent("*.txt"))
+        try Data("y".utf8).write(to: dir.appendingPathComponent("b.txt"))
+        try Data("cambio\n".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        try await repo.stage(["*.txt"])
+        #expect(try await repo.status().staged.map(\.path) == ["*.txt"])
+        try await repo.unstage(["*.txt"], hasHead: true)
+        try await repo.discard(tracked: [], untracked: ["*.txt"])
+        #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent("*.txt").path))
+        #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("b.txt").path))
+        #expect(try String(contentsOf: dir.appendingPathComponent("a.txt"), encoding: .utf8) == "cambio\n")
     }
 
     @Test func remoteWorkflow() async throws {

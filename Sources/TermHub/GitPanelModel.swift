@@ -71,6 +71,8 @@ final class GitPanelModel: ObservableObject {
             return
         }
         repository = nil
+        // Un refresco en vuelo del repo anterior ya no debe aplicarse.
+        generation += 1
         if explorerVisible { refresh() }
     }
 
@@ -166,7 +168,9 @@ final class GitPanelModel: ObservableObject {
 
     func unstage(_ files: [GitFileChange]) {
         let hasHead = status.head != nil
-        perform("Quitando…") { try await $0.unstage(files.map(\.path), hasHead: hasHead) }
+        // En un renombrado también el origen: si no, su borrado queda preparado.
+        let paths = files.flatMap { [$0.path] + ($0.originalPath.map { [$0] } ?? []) }
+        perform("Quitando…") { try await $0.unstage(paths, hasHead: hasHead) }
     }
 
     func discard(_ files: [GitFileChange]) {

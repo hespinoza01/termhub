@@ -88,7 +88,8 @@ public struct GitRepository: Sendable {
 
     /// El mensaje va por stdin: nunca en la línea de comandos.
     public func commit(message: String) async throws {
-        _ = try await git(["commit", "-q", "-F", "-"], input: Data(message.utf8))
+        // Con el timeout largo: los hooks (lint, tests) pueden tardar.
+        _ = try await git(["commit", "-q", "-F", "-"], input: Data(message.utf8), timeout: Self.networkTimeout)
     }
 
     // MARK: Red
