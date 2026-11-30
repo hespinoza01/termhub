@@ -79,7 +79,7 @@ final class DirectoryPaneModel: ObservableObject {
     // MARK: Operaciones
 
     func makeDirectory(named name: String) async {
-        guard let fileSystem, Self.isValidName(name) else {
+        guard let fileSystem, FilePaths.isValidName(name) else {
             operationError = "Nombre inválido: sin / ni caracteres de control."
             return
         }
@@ -87,7 +87,7 @@ final class DirectoryPaneModel: ObservableObject {
     }
 
     func rename(_ entry: FileEntry, to name: String) async {
-        guard let fileSystem, Self.isValidName(name) else {
+        guard let fileSystem, FilePaths.isValidName(name) else {
             operationError = "Nombre inválido: sin / ni caracteres de control."
             return
         }
@@ -99,11 +99,7 @@ final class DirectoryPaneModel: ObservableObject {
     func delete(_ targets: [FileEntry]) async {
         guard let fileSystem else { return }
         // Ni /, ni el home, ni una carpeta que lo contenga (p. ej. /Users).
-        let homePath = FilePaths.normalized(home)
-        let protected = targets.filter {
-            let path = FilePaths.normalized($0.path)
-            return path == "/" || path == homePath || homePath.hasPrefix(path + "/")
-        }
+        let protected = targets.filter { FilePaths.isProtectedFromDeletion($0.path, home: home) }
         guard protected.isEmpty else {
             operationError = "TermHub no borra /, tu carpeta home ni las que la contienen."
             return
@@ -114,12 +110,6 @@ final class DirectoryPaneModel: ObservableObject {
             }
         }
         selection = []
-    }
-
-    static func isValidName(_ name: String) -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        return !trimmed.isEmpty && trimmed != "." && trimmed != ".." && !name.contains("/")
-            && !name.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
     }
 
     // MARK: Privado
