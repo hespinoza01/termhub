@@ -41,8 +41,9 @@ public enum LineDiff {
     static func lines(_ data: Data) -> [String] {
         guard !data.isEmpty else { return [] }
         let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        var result = text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
-            line.hasSuffix("\r") ? String(line.dropLast()) : String(line)
+        // `components` y no `split`: en Swift "\r\n" es un solo Character y no se partiría.
+        var result = text.components(separatedBy: "\n").map { line in
+            line.hasSuffix("\r") ? String(line.dropLast()) : line
         }
         if result.last == "" { result.removeLast() }
         return result
