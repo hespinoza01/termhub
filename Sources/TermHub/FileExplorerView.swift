@@ -11,14 +11,20 @@ struct FileExplorerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            PanelTabs(selection: $model.panel, isRemote: model.isRemote, gitCount: model.git.changeCount)
             Divider().overlay(Color.black.opacity(0.4))
-            content
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.accent, lineWidth: dropTargeted ? 2 : 0))
-                // Archivos de Finder: se suben a la carpeta a la vista.
-                .onDrop(of: [.fileURL], isTargeted: model.canTransfer ? $dropTargeted : .constant(false)) {
-                    upload($0, to: nil)
-                }
+            if model.panel == .git {
+                GitPanelView(model: model.git, isActive: isActive)
+            } else {
+                header
+                Divider().overlay(Color.black.opacity(0.4))
+                content
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.accent, lineWidth: dropTargeted ? 2 : 0))
+                    // Archivos de Finder: se suben a la carpeta a la vista.
+                    .onDrop(of: [.fileURL], isTargeted: model.canTransfer ? $dropTargeted : .constant(false)) {
+                        upload($0, to: nil)
+                    }
+            }
             if let sftp = model.sftp, let endpoint = model.endpoint {
                 TransferStrip(sftp: sftp, endpoint: endpoint) { model.showAllTransfers?() }
             }
@@ -45,9 +51,6 @@ struct FileExplorerView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 2) {
-                Text(model.isRemote ? "Servidor" : "Archivos")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.secondaryText)
                 Spacer()
                 iconButton("arrow.up", help: "Carpeta superior", disabled: model.directory == nil || model.directory == "/") {
                     model.goUp()
@@ -266,5 +269,46 @@ private struct TransferStrip: View {
             .padding(8)
             .background(Theme.card)
         }
+    }
+}
+
+/// Subtabs del panel lateral: Archivos | Git (con el número de cambios).
+private struct PanelTabs: View {
+    @Binding var selection: FileExplorerModel.Panel
+    let isRemote: Bool
+    let gitCount: Int
+
+    var body: some View {
+        HStack(spacing: 4) {
+            tab(isRemote ? "Servidor" : "Archivos", symbol: "folder", value: .files, badge: nil)
+            tab("Git", symbol: "arrow.triangle.branch", value: .git, badge: gitCount > 0 ? gitCount : nil)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    private func tab(_ title: String, symbol: String, value: FileExplorerModel.Panel, badge: Int?) -> some View {
+        let selected = selection == value
+        return Button { selection = value } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol).font(.system(size: 10))
+                Text(title).font(.system(size: 11, weight: .semibold))
+                if let badge {
+                    Text(badge > 999 ? "999+" : "\(badge)")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Theme.accent))
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Theme.tabSelected : .clear))
+            .foregroundStyle(selected ? .white : Theme.secondaryText)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
