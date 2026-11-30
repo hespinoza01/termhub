@@ -266,6 +266,138 @@ extension SFTPIntegrationTests {
     }
 }
 
+extension SFTPIntegrationTests {
+    struct TimedOut: Error {}
+
+    /// Falla en vez de colgar la suite si `operation` no termina a tiempo.
+    private func within<T: Sendable>(_ seconds: Double, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(for: .seconds(seconds))
+                throw TimedOut()
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
+    private func entries(_ url: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
+    }
+
+    /// El origen manda parte de los datos y falla: `pipe` termina (sin colgarse esperando al
+    /// destino) y el error informado es el del origen, no el del destino cortado.
+    @Test func pipeSourceFailingMidStreamReportsSourceError() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let out = f.server.appendingPathComponent("out.bin")
+        let source = "head -c 4000000 /dev/zero; exit 9"
+        let destination = "cat > \(RemoteFileSystem.quoted(out.path))"
+        do {
+            try await within(30) {
+                try await FileTransfer.pipe(from: f.remote, script: source, paths: [], to: f.remote,
+                                            script: destination, paths: [out.path]) { _ in }
+            }
+            Issue.record("debía fallar")
+        } catch let error as FileSystemError {
+            #expect(error == .failed("El servidor respondió con código 9."), "\(error)")
+        }
+    }
+
+    /// Cancelar `pipe` desde fuera corta los dos ssh y relanza la cancelación.
+    @Test func pipeExternalCancelStopsBothSides() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let out = f.server.appendingPathComponent("out.bin")
+        let started = Date()
+        let task = Task {
+            try await FileTransfer.pipe(from: f.remote, script: "cat /dev/zero", paths: [], to: f.remote,
+                                        script: "cat > \(RemoteFileSystem.quoted(out.path))", paths: [out.path]) { _ in }
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        task.cancel()
+        let result = try await within(30) { await task.result }
+        if case .success = result { Issue.record("un flujo infinito no puede terminar bien") }
+        #expect(Date().timeIntervalSince(started) < 30)
+    }
+
+    /// El destino rechaza el archivo (no llega al tamaño esperado): con reemplazo, el
+    /// original queda intacto y no quedan temporales.
+    @Test func relayIncompleteFileKeepsOriginal() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let a = f.server.appendingPathComponent("a"), b = f.server.appendingPathComponent("b")
+        try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+        try Data("nuevo".utf8).write(to: a.appendingPathComponent("nota.txt"))
+        try Data("viejo".utf8).write(to: b.appendingPathComponent("nota.txt"))
+        do {
+            try await within(30) {
+                try await FileTransfer.relay(from: f.remote, path: a.appendingPathComponent("nota.txt").path,
+                                             isDirectory: false, size: 15, to: f.remote,
+                                             path: FilePaths.join(b.path, "nota.txt"), replace: true) { _ in }
+            }
+            Issue.record("debía fallar")
+        } catch let error as FileSystemError {
+            #expect(error == .failed("El archivo no llegó completo al servidor; el original quedó intacto."), "\(error)")
+        }
+        #expect(try String(contentsOf: b.appendingPathComponent("nota.txt"), encoding: .utf8) == "viejo")
+        #expect(try entries(b) == ["nota.txt"])
+    }
+
+    /// Carpeta cuyo origen falla (un archivo ilegible: `tar -c` termina con error aunque el
+    /// destino extraiga lo demás): con reemplazo, la carpeta de destino no se toca.
+    @Test func relayDirectoryWithFailingSourceKeepsDestination() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let a = f.server.appendingPathComponent("a"), b = f.server.appendingPathComponent("b")
+        let tree = a.appendingPathComponent("proyecto")
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b.appendingPathComponent("proyecto"), withIntermediateDirectories: true)
+        try Data("viejo".utf8).write(to: b.appendingPathComponent("proyecto/leeme.txt"))
+        try Data("nuevo".utf8).write(to: tree.appendingPathComponent("leeme.txt"))
+        let secret = tree.appendingPathComponent("secreto.txt")
+        try Data("x".utf8).write(to: secret)
+        chmod(secret.path, 0)
+        defer { chmod(secret.path, 0o644) }
+        do {
+            try await within(30) {
+                try await FileTransfer.relay(from: f.remote, path: tree.path, isDirectory: true, size: nil,
+                                             to: f.remote, path: FilePaths.join(b.path, "proyecto"), replace: true) { _ in }
+            }
+            Issue.record("debía fallar")
+        } catch is TimedOut {
+            Issue.record("el relay se colgó")
+        } catch {}
+        #expect(try String(contentsOf: b.appendingPathComponent("proyecto/leeme.txt"), encoding: .utf8) == "viejo")
+        #expect(try entries(b.appendingPathComponent("proyecto")) == ["leeme.txt"])
+        #expect(try entries(b) == ["proyecto"])
+    }
+
+    /// Cancelar una carpeta a mitad: ni destino ni temporales.
+    @Test func relayDirectoryCancelLeavesNothingBehind() async throws {
+        guard let f = try await fixture() else { return }
+        defer { f.close() }
+        let a = f.server.appendingPathComponent("a"), b = f.server.appendingPathComponent("b")
+        let tree = a.appendingPathComponent("pesada")
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+        try randomFile(tree.appendingPathComponent("uno.bin"), bytes: 48 * 1024 * 1024)
+        try randomFile(tree.appendingPathComponent("dos.bin"), bytes: 48 * 1024 * 1024)
+        let relay = Task {
+            try await FileTransfer.relay(from: f.remote, path: tree.path, isDirectory: true, size: nil,
+                                         to: f.remote, path: FilePaths.join(b.path, "pesada"), replace: false) { _ in }
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        relay.cancel()
+        let result = try await within(30) { await relay.result }
+        if case .success = result { Issue.record("el relay terminó antes de cancelarse") }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(try entries(b) == [])
+    }
+}
+
 @Suite struct LocalFileOperationTests {
     @Test func makeRenameDeleteExists() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
