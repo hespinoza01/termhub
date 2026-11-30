@@ -23,7 +23,8 @@ struct DiffView: View {
 
     var body: some View {
         switch result {
-        case .identical: message("Sin diferencias de texto (puede cambiar solo el modo o los finales de línea).")
+        case .identical: message("Sin cambios de contenido (puede cambiar solo el modo del archivo).")
+        case .lineEndingsOnly: message("Solo cambian los finales de línea (CRLF ↔ LF o el salto de línea final).")
         case .binary: message("Archivo binario: no se puede mostrar el diff.")
         case .tooLarge: message("El archivo es demasiado grande para mostrar el diff (más de 5 MB).")
         case .text(let hunks):

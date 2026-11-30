@@ -16,7 +16,10 @@ public struct DiffHunk: Equatable, Sendable {
 
 public enum DiffResult: Equatable, Sendable {
     case text([DiffHunk])
+    /// Bytes idénticos (puede cambiar solo el modo del archivo).
     case identical
+    /// Mismas líneas, distintos finales (CRLF ↔ LF o el salto del final).
+    case lineEndingsOnly
     case binary
     case tooLarge
 }
@@ -29,7 +32,7 @@ public enum LineDiff {
         if old.count > sizeLimit || new.count > sizeLimit { return .tooLarge }
         if isBinary(old) || isBinary(new) { return .binary }
         let oldLines = lines(old), newLines = lines(new)
-        if oldLines == newLines { return .identical }
+        if oldLines == newLines { return old == new ? .identical : .lineEndingsOnly }
         return .text(hunks(diff(oldLines, newLines), context: context))
     }
 

@@ -44,8 +44,9 @@ struct GitPanelView: View {
     private var repository: some View {
         VStack(spacing: 0) {
             branchHeader
-            if let error = model.actionError { errorBanner(error) }
-            if case .failed(let message) = model.phase { errorBanner(message) }
+            if let error = model.actionError { errorBanner(error) { model.actionError = nil } }
+            if let error = model.refreshError { errorBanner(error) { model.dismissRefreshError() } }
+            if case .failed(let message) = model.phase { errorBanner(message, dismiss: nil) }
             commitBox
             Divider().overlay(Color.black.opacity(0.4))
             ScrollView {
@@ -133,13 +134,15 @@ struct GitPanelView: View {
         .padding(.bottom, 8)
     }
 
-    private func errorBanner(_ text: String) -> some View {
+    private func errorBanner(_ text: String, dismiss: (() -> Void)?) -> some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
             Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            Button { model.actionError = nil } label: { Image(systemName: "xmark") }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.secondaryText)
+            if let dismiss {
+                Button(action: dismiss) { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.secondaryText)
+            }
         }
         .font(.system(size: 11))
         .padding(8)

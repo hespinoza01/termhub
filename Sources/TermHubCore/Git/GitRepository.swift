@@ -54,11 +54,20 @@ public struct GitRepository: Sendable {
         do {
             let output = try await git(["cat-file", "-s", spec])
             size = Int64(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        } catch is GitError {
+        } catch let error as GitError where Self.isMissingObject(error) {
             return nil
         }
         guard size <= LineDiff.sizeLimit else { throw FileSystemError.tooLarge(size) }
         return try await git(["cat-file", "blob", spec])
+    }
+
+    /// El archivo no está en esa revisión (archivo nuevo, o repo sin commits). Cualquier otro
+    /// error (repo dañado, sin permiso) se propaga: mostrarlo como archivo nuevo engañaría.
+    static func isMissingObject(_ error: GitError) -> Bool {
+        guard error.status == 128 else { return false }
+        let text = error.message.lowercased()
+        return ["does not exist", "exists on disk, but not in", "not a valid object name", "invalid object name"]
+            .contains { text.contains($0) }
     }
 
     // MARK: Cambios

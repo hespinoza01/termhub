@@ -108,7 +108,9 @@ import Testing
         #expect(added[0].lines.allSatisfy { $0.kind == .added })
         guard case .text(let removed) = diff("x\ny\n", "") else { Issue.record("sin hunks"); return }
         #expect(removed[0].lines.allSatisfy { $0.kind == .removed })
-        #expect(diff("igual\r\n", "igual\n") == .identical)
+        #expect(diff("igual\r\n", "igual\n") == .lineEndingsOnly)
+        #expect(diff("igual", "igual\n") == .lineEndingsOnly)
+        #expect(diff("igual\n", "igual\n") == .identical)
         guard case .text(let crlf) = diff("a\r\nb\r\n", "a\r\nc\r\n") else { Issue.record("sin hunks"); return }
         #expect(crlf[0].lines.map(\.text) == ["a", "b", "c"])
     }
@@ -162,6 +164,8 @@ import Testing
         status = try await repo.status()
         #expect(status.staged.map(\.path) == ["a.txt"])
 
+        // Sin commits todavía: HEAD no existe y el archivo cuenta como nuevo.
+        #expect(try await repo.contents(of: "a.txt", at: .head) == nil)
         try await repo.commit(message: "primero \"con comillas\" y 'simples'\n\ncuerpo")
         status = try await repo.status()
         #expect(status.head != nil)
@@ -230,5 +234,49 @@ import Testing
 
         // Argumentos con caracteres de control no llegan al servidor.
         await #expect(throws: FileSystemError.self) { try await repo.stage(["a\nb"]) }
+    }
+}
+
+@Suite struct GitDiffPlanTests {
+    @Test func sourcesPerSection() {
+        let modified = GitFileChange(path: "src/a.swift", index: "M", worktree: "M")
+        #expect(GitDiffPlan.plan(for: modified, staged: true)
+            == GitDiffPlan(subtitle: "Cambios preparados", canOpenFile: true,
+                           old: .head("src/a.swift"), new: .index("src/a.swift")))
+        #expect(GitDiffPlan.plan(for: modified, staged: false)
+            == GitDiffPlan(subtitle: "Cambios", canOpenFile: true, old: .index("src/a.swift"), new: .worktree))
+
+        let renamed = GitFileChange(path: "nuevo.txt", originalPath: "viejo.txt", index: "R")
+        #expect(GitDiffPlan.plan(for: renamed, staged: true).old == .head("viejo.txt"))
+
+        let stagedDelete = GitFileChange(path: "b.txt", index: "D")
+        let plan = GitDiffPlan.plan(for: stagedDelete, staged: true)
+        #expect(plan.new == .empty && !plan.canOpenFile)
+
+        let worktreeDelete = GitFileChange(path: "c.txt", worktree: "D")
+        #expect(GitDiffPlan.plan(for: worktreeDelete, staged: false)
+            == GitDiffPlan(subtitle: "Cambios", canOpenFile: false, old: .index("c.txt"), new: .empty))
+
+        let untracked = GitFileChange(path: "d.txt", isUntracked: true)
+        #expect(GitDiffPlan.plan(for: untracked, staged: false)
+            == GitDiffPlan(subtitle: "Sin rastrear", canOpenFile: true, old: .empty, new: .worktree))
+
+        let conflict = GitFileChange(path: "e.txt", index: "U", worktree: "U", isConflicted: true)
+        #expect(GitDiffPlan.plan(for: conflict, staged: false)
+            == GitDiffPlan(subtitle: "Conflicto", canOpenFile: true, old: .head("e.txt"), new: .worktree))
+    }
+
+    @Test func missingObjectVersusRealError() {
+        #expect(GitRepository.isMissingObject(GitError(status: 128, message: "fatal: path 'x' does not exist in 'HEAD'")))
+        #expect(GitRepository.isMissingObject(GitError(status: 128, message: "fatal: path 'x' exists on disk, but not in the index")))
+        #expect(GitRepository.isMissingObject(GitError(status: 128, message: "fatal: path 'x' exists on disk, but not in 'HEAD'")))
+        #expect(GitRepository.isMissingObject(GitError(status: 128, message: "fatal: Not a valid object name HEAD:x")))
+        #expect(!GitRepository.isMissingObject(GitError(status: 128, message: "fatal: bad object 1234")))
+        #expect(!GitRepository.isMissingObject(GitError(status: 1, message: "does not exist")))
+    }
+
+    @Test func environmentKeepsUserSSHCommand() {
+        #expect(!GitEnvironment.variables.contains { $0.hasPrefix("GIT_SSH_COMMAND=") })
+        #expect(GitEnvironment.variables.contains("SSH_ASKPASS_REQUIRE=force"))
     }
 }

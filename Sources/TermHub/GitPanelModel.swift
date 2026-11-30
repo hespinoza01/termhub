@@ -24,6 +24,10 @@ final class GitPanelModel: ObservableObject {
     @Published private(set) var busy: String?
     /// Error de la última acción (se muestra arriba del panel).
     @Published var actionError: String?
+    /// Falló un refresco periódico con datos ya en pantalla: se avisa sin borrarlos.
+    @Published private(set) var refreshError: String?
+    /// El que el usuario cerró: no se vuelve a mostrar mientras siga siendo el mismo error.
+    private var dismissedRefreshError: String?
     @Published var message = ""
     @Published var notice: String?
 
@@ -71,6 +75,7 @@ final class GitPanelModel: ObservableObject {
             return
         }
         repository = nil
+        refreshError = nil
         (status, commits, graph, phase) = (GitStatus(), [], [], .loading)
         // Un refresco en vuelo del repo anterior ya no debe aplicarse.
         generation += 1
@@ -91,8 +96,9 @@ final class GitPanelModel: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
-                guard !Task.isCancelled else { return }
-                self?.refresh(quiet: true)
+                guard !Task.isCancelled, let self else { return }
+                // Si el anterior sigue en curso (servidor lento), se salta este ciclo.
+                if !self.refreshing { self.refresh(quiet: true) }
             }
         }
     }
@@ -112,7 +118,10 @@ final class GitPanelModel: ObservableObject {
         }
         // Un refresco a la vez; si llega otro mientras tanto, se repite al terminar.
         guard !refreshing else {
+            // El que está en curso puede traer datos de antes de esta petición (p. ej. de antes
+            // de un commit): se descarta y se repite al terminar.
             pendingRefresh = true
+            generation += 1
             return
         }
         refreshing = true
@@ -137,6 +146,7 @@ final class GitPanelModel: ObservableObject {
                 } else {
                     guard run == generation else { return }
                     (self.repository, status, commits, graph, phase) = (nil, GitStatus(), [], [], .notRepository)
+                    refreshError = nil
                     return
                 }
                 let status = try await repository.status()
@@ -149,12 +159,23 @@ final class GitPanelModel: ObservableObject {
                     graph = GitGraph.rows(commits)
                 }
                 phase = .ready
+                (refreshError, dismissedRefreshError) = (nil, nil)
             } catch {
                 guard run == generation else { return }
-                if quiet, phase == .ready { return }
+                if quiet, phase == .ready {
+                    let text = "No se pudo actualizar: " + Self.describe(error)
+                    if text != dismissedRefreshError { refreshError = text }
+                    return
+                }
+                refreshError = nil
                 phase = .failed(Self.describe(error))
             }
         }
+    }
+
+    func dismissRefreshError() {
+        dismissedRefreshError = refreshError
+        refreshError = nil
     }
 
     // MARK: Acciones
@@ -232,42 +253,25 @@ final class GitPanelModel: ObservableObject {
 
     // MARK: Diff
 
-    /// Qué comparar según la sección: preparados = HEAD → índice; cambios = índice → archivo;
-    /// sin rastrear = nada → archivo; conflicto = HEAD → archivo (con sus marcas).
+    /// Qué comparar según la sección (ver `GitDiffPlan`).
     func diffRequest(for file: GitFileChange, staged: Bool) -> DiffRequest? {
         guard let repository, let readFile else { return nil }
         let absolute = FilePaths.join(repository.root, file.path)
-        let path = file.path
-        let original = file.originalPath ?? file.path
-        @Sendable func worktree() async throws -> Data { try await readFile(absolute) }
-        @Sendable func diff(_ old: () async throws -> Data?, _ new: () async throws -> Data?) async throws -> DiffResult {
+        let plan = GitDiffPlan.plan(for: file, staged: staged)
+        @Sendable func load(_ source: GitDiffSource) async throws -> Data {
+            switch source {
+            case .empty: Data()
+            case .head(let path): try await repository.contents(of: path, at: .head) ?? Data()
+            case .index(let path): try await repository.contents(of: path, at: .index) ?? Data()
+            case .worktree: try await readFile(absolute)
+            }
+        }
+        return DiffRequest(path: absolute, subtitle: plan.subtitle, canOpenFile: plan.canOpenFile) {
             do {
-                let before = try await old() ?? Data()
-                let after = try await new() ?? Data()
-                return LineDiff.unified(old: before, new: after)
+                return LineDiff.unified(old: try await load(plan.old), new: try await load(plan.new))
             } catch FileSystemError.tooLarge {
                 return .tooLarge
             }
-        }
-        if staged {
-            return DiffRequest(path: absolute, subtitle: "Cambios preparados", canOpenFile: file.index != "D") {
-                try await diff({ try await repository.contents(of: original, at: .head) },
-                               { try await repository.contents(of: path, at: .index) })
-            }
-        }
-        if file.isUntracked {
-            return DiffRequest(path: absolute, subtitle: "Sin rastrear", canOpenFile: true) {
-                try await diff({ nil }, worktree)
-            }
-        }
-        if file.isConflicted {
-            return DiffRequest(path: absolute, subtitle: "Conflicto", canOpenFile: true) {
-                try await diff({ try await repository.contents(of: path, at: .head) }, worktree)
-            }
-        }
-        let deleted = file.worktree == "D"
-        return DiffRequest(path: absolute, subtitle: "Cambios", canOpenFile: !deleted) {
-            try await diff({ try await repository.contents(of: path, at: .index) }, { deleted ? nil : try await worktree() })
         }
     }
 

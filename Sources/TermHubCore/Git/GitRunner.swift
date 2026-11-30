@@ -40,8 +40,10 @@ enum GitEnvironment {
         "GIT_TERMINAL_PROMPT=0",
         "GIT_OPTIONAL_LOCKS=0",
         "GIT_ASKPASS=/usr/bin/false",
+        // ssh pide passphrase, contraseña o confirmar huella siempre por askpass, que falla
+        // al instante. Sin `GIT_SSH_COMMAND`: respeta el `core.sshCommand` del usuario.
         "SSH_ASKPASS=/usr/bin/false",
-        "GIT_SSH_COMMAND=ssh -o BatchMode=yes",
+        "SSH_ASKPASS_REQUIRE=force",
         "GIT_PAGER=cat",
         "GIT_EDITOR=true",
         "LC_ALL=C",
