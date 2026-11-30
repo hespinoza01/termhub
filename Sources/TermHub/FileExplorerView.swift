@@ -8,6 +8,33 @@ struct FileExplorerView: View {
     /// Las pestañas ocultas siguen montadas: solo la visible lista archivos.
     let isActive: Bool
     @State private var dropTargeted = false
+    /// Diálogo de nombre abierto (nuevo archivo/carpeta o renombrar).
+    @State private var prompt: NamePrompt?
+    @State private var promptName = ""
+    @State private var deleting: FileEntry?
+    /// Los atajos (⌘C, ⌘X, ⌘V, ⌘D, borrar) solo actúan con la lista enfocada: la
+    /// terminal conserva su ⌘C/⌘V.
+    @FocusState private var listFocused: Bool
+
+    enum NamePrompt {
+        /// Carpeta donde crear (`nil`: la carpeta a la vista).
+        case newFile(String?)
+        case newFolder(String?)
+        case rename(FileEntry)
+
+        var title: String {
+            switch self {
+            case .newFile: "Nuevo archivo"
+            case .newFolder: "Nueva carpeta"
+            case .rename(let entry): "Renombrar «\(entry.name)»"
+            }
+        }
+
+        var action: String {
+            if case .rename = self { return "Renombrar" }
+            return "Crear"
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,6 +70,22 @@ struct FileExplorerView: View {
             }
         }
         .background(Theme.sidebar)
+        .alert(prompt?.title ?? "", isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } })) {
+            TextField("Nombre", text: $promptName)
+            Button(prompt?.action ?? "Crear") { submitPrompt() }
+            Button("Cancelar", role: .cancel) { prompt = nil }
+        }
+        .confirmationDialog(deleting.map { "¿Eliminar «\($0.name)»?" } ?? "",
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            Button("Eliminar", role: .destructive) {
+                if let entry = deleting { model.delete(entry) }
+                deleting = nil
+            }
+        } message: {
+            Text(deleting.map { $0.kind == .directory && !$0.isSymlink } == true
+                 ? "La carpeta se borra con todo su contenido. No se puede deshacer."
+                 : "No se puede deshacer.")
+        }
         .onAppear { if isActive { model.appear() } }
         .onDisappear { model.disappear() }
         .onChange(of: isActive) { _, active in if active { model.appear() } else { model.disappear() } }
@@ -51,6 +94,17 @@ struct FileExplorerView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 2) {
+                iconButton("doc.badge.plus", help: "Nuevo archivo", disabled: model.directory == nil) {
+                    ask(.newFile(nil))
+                }
+                iconButton("folder.badge.plus", help: "Nueva carpeta", disabled: model.directory == nil) {
+                    ask(.newFolder(nil))
+                }
+                if let clipboard = model.clipboard {
+                    iconButton("doc.on.clipboard", help: pasteHelp(clipboard), disabled: model.directory == nil) {
+                        model.paste()
+                    }
+                }
                 Spacer()
                 iconButton("arrow.up", help: "Carpeta superior", disabled: model.directory == nil || model.directory == "/") {
                     model.goUp()
@@ -69,9 +123,81 @@ struct FileExplorerView: View {
                 }
             }
             if let directory = model.directory { breadcrumbs(directory) }
+            if model.directory != nil { filterField }
+            if let error = model.operationError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { model.operationError = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.secondaryText)
+                }
+                .font(.system(size: 11))
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Theme.card))
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+    }
+
+    /// Filtra la carpeta al escribir; ⏎ o el botón buscan también en subcarpetas.
+    private var filterField: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass").font(.system(size: 10)).foregroundStyle(Theme.secondaryText)
+                TextField("Filtrar (⏎ busca en subcarpetas)", text: $model.filter)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11))
+                    .onSubmit { model.searchSubfolders() }
+                if model.isSearching {
+                    ProgressView().controlSize(.mini)
+                }
+                if !model.filter.isEmpty {
+                    Button { model.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10))
+                        .foregroundStyle(Theme.secondaryText)
+                        .help("Limpiar filtro")
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 22)
+            .background(RoundedRectangle(cornerRadius: 5).fill(Theme.card))
+            if !model.filter.trimmingCharacters(in: .whitespaces).isEmpty, model.searchResults == nil, !model.isSearching {
+                Button("Buscar «\(model.filter.trimmingCharacters(in: .whitespaces))» en subcarpetas") {
+                    model.searchSubfolders()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+            }
+        }
+    }
+
+    private func pasteHelp(_ clipboard: FileExplorerModel.Clipboard) -> String {
+        let what = clipboard.entries.count == 1 ? "«\(clipboard.entries[0].name)»" : "\(clipboard.entries.count) elementos"
+        return (clipboard.cut ? "Mover " : "Pegar ") + what + " aquí"
+    }
+
+    private func ask(_ prompt: NamePrompt) {
+        if case .rename(let entry) = prompt { promptName = entry.name } else { promptName = "" }
+        self.prompt = prompt
+    }
+
+    private func submitPrompt() {
+        guard let prompt else { return }
+        let name = promptName
+        switch prompt {
+        case .newFile(let directory): model.newFile(named: name, in: directory)
+        case .newFolder(let directory): model.newFolder(named: name, in: directory)
+        case .rename(let entry): model.rename(entry, to: name)
+        }
+        self.prompt = nil
+    }
+
+    private var selectedEntry: FileEntry? {
+        guard let selection = model.selection else { return nil }
+        return (model.searchResults ?? model.visibleEntries).first { $0.id == selection }
     }
 
     private func breadcrumbs(_ directory: String) -> some View {
@@ -118,11 +244,63 @@ struct FileExplorerView: View {
             placeholder(error, symbol: "exclamationmark.triangle")
         } else if model.directory == nil || (model.isLoading && model.entries.isEmpty) {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let results = model.searchResults {
+            searchList(results)
         } else if model.visibleEntries.isEmpty {
-            placeholder("Carpeta vacía", symbol: "folder")
+            placeholder(model.filter.isEmpty ? "Carpeta vacía" : "Nada coincide con el filtro.", symbol: "folder")
+                .contentShape(Rectangle())
+                .contextMenu { blankMenu }
         } else {
             list
         }
+    }
+
+    /// Menú del área vacía de la carpeta.
+    @ViewBuilder
+    private var blankMenu: some View {
+        Button("Nuevo archivo…") { ask(.newFile(nil)) }
+        Button("Nueva carpeta…") { ask(.newFolder(nil)) }
+        if let clipboard = model.clipboard {
+            Divider()
+            Button(pasteHelp(clipboard)) { model.paste() }
+        }
+    }
+
+    private func searchList(_ results: [FileEntry]) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(results.isEmpty ? "Sin resultados en subcarpetas"
+                     : "\(results.count) resultado\(results.count == 1 ? "" : "s")\(model.searchTruncated ? " (hay más; afina la búsqueda)" : "")")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.secondaryText)
+                Spacer()
+                Button { model.clearSearch() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.secondaryText)
+                    .help("Volver a la carpeta")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            ScrollView {
+                LazyVStack(spacing: 1) {
+                    ForEach(results) { entry in
+                        FileRow(entry: entry, isSelected: model.selection == entry.id, detail: model.searchFolder(of: entry))
+                            .onTapGesture(count: 2) { model.activate(entry) }
+                            .simultaneousGesture(TapGesture().onEnded { select(entry) })
+                            .contextMenu { menu(for: entry) }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+            .modifier(shortcuts)
+        }
+    }
+
+    private func select(_ entry: FileEntry) {
+        model.selection = entry.id
+        listFocused = true
     }
 
     private var list: some View {
@@ -131,7 +309,7 @@ struct FileExplorerView: View {
                 ForEach(model.visibleEntries) { entry in
                     FileRow(entry: entry, isSelected: model.selection == entry.id)
                         .onTapGesture(count: 2) { model.activate(entry) }
-                        .simultaneousGesture(TapGesture().onEnded { model.selection = entry.id })
+                        .simultaneousGesture(TapGesture().onEnded { select(entry) })
                         .onDrag { model.itemProvider(for: entry) }
                         .contextMenu { menu(for: entry) }
                         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
@@ -143,7 +321,15 @@ struct FileExplorerView: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
+            // Espacio libre bajo las filas: menú de la carpeta.
+            Color.clear.frame(height: 60).contentShape(Rectangle()).contextMenu { blankMenu }
         }
+        .modifier(shortcuts)
+    }
+
+    private var shortcuts: ListShortcuts {
+        ListShortcuts(focused: $listFocused, selected: selectedEntry, model: model,
+                      duplicate: { model.duplicate($0) }, delete: { deleting = $0 })
     }
 
     @ViewBuilder
@@ -175,6 +361,22 @@ struct FileExplorerView: View {
         }
         Button("Copiar ruta absoluta") { model.copy(entry.path, notice: "Ruta absoluta copiada.") }
         Button("Insertar ruta en la terminal") { model.insertIntoTerminal(entry) }
+        Divider()
+        if entry.kind == .directory && !entry.isSymlink {
+            Button("Nuevo archivo aquí…") { ask(.newFile(entry.path)) }
+            Button("Nueva carpeta aquí…") { ask(.newFolder(entry.path)) }
+        }
+        Button("Renombrar…") { ask(.rename(entry)) }
+        Button("Duplicar") { model.duplicate(entry) }
+        Button("Copiar") { model.copyItems([entry]) }
+        Button("Cortar") { model.cutItems([entry]) }
+        if entry.kind == .directory, let clipboard = model.clipboard {
+            Button(pasteHelp(clipboard).replacingOccurrences(of: " aquí", with: " en «\(entry.name)»")) {
+                model.paste(into: entry.path)
+            }
+        }
+        Divider()
+        Button("Eliminar…", role: .destructive) { deleting = entry }
     }
 
     private func upload(_ providers: [NSItemProvider], to directory: String?) -> Bool {
@@ -210,6 +412,8 @@ struct FileExplorerView: View {
 private struct FileRow: View {
     let entry: FileEntry
     let isSelected: Bool
+    /// Carpeta del resultado, en la búsqueda en subcarpetas.
+    var detail: String?
     @State private var hovering = false
 
     var body: some View {
@@ -223,6 +427,13 @@ private struct FileRow: View {
                 .foregroundStyle(entry.isHidden ? Theme.secondaryText : .white.opacity(0.9))
                 .lineLimit(1)
                 .truncationMode(.middle)
+            if let detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 6)
@@ -310,5 +521,44 @@ private struct PanelTabs: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Atajos de la lista de archivos, solo con la lista enfocada: los de edición van por el
+/// responder chain (⌘C/⌘X/⌘V/borrar del menú Edición), así la terminal no los pierde.
+private struct ListShortcuts: ViewModifier {
+    let focused: FocusState<Bool>.Binding
+    let selected: FileEntry?
+    let model: FileExplorerModel
+    let duplicate: (FileEntry) -> Void
+    let delete: (FileEntry) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .focusable()
+            .focusEffectDisabled()
+            .focused(focused)
+            .onCopyCommand {
+                guard let selected else { return [] }
+                model.copyItems([selected])
+                return [model.itemProvider(for: selected)]
+            }
+            .onCutCommand {
+                guard let selected else { return [] }
+                model.cutItems([selected])
+                return [model.itemProvider(for: selected)]
+            }
+            // Lo que se pega es lo copiado en el panel; el portapapeles del sistema solo
+            // habilita el comando (Copiar dejó ahí la ruta o el archivo).
+            .onPasteCommand(of: [.fileURL, .plainText, .utf8PlainText]) { _ in
+                // Como en Finder: en la carpeta a la vista (dentro de otra, por su menú).
+                if model.clipboard != nil { model.paste() }
+            }
+            .onDeleteCommand { if let selected { delete(selected) } }
+            .onKeyPress(KeyEquivalent("d"), phases: .down) { press in
+                guard press.modifiers == .command, let selected else { return .ignored }
+                duplicate(selected)
+                return .handled
+            }
     }
 }
