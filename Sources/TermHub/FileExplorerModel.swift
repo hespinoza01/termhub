@@ -36,11 +36,37 @@ final class FileExplorerModel: ObservableObject {
     /// Editor del panel derecho de la misma pestaña, sobre el mismo `FileSystem`.
     let editor: EditorModel
 
+    /// Subtabs del panel: archivos o Source Control.
+    enum Panel { case files, git }
+    @Published var panel: Panel = .files {
+        didSet { git.setVisibility(explorer: isVisible, panel: panel == .git) }
+    }
+    /// Git del repo que contiene `directory` (en este Mac o en el servidor).
+    let git: GitPanelModel
+    private var gitSubscription: AnyCancellable?
+
     init(fileSystem: (any FileSystem)?, terminal: TerminalViewState) {
         self.fileSystem = fileSystem
         self.terminal = terminal
         editor = EditorModel(fileSystem: fileSystem)
+        git = GitPanelModel(runner: fileSystem.flatMap(Self.gitRunner))
         editor.openExternally = { [weak self] entry in self?.openWithDefaultApp(entry) }
+        git.openFile = { [weak self] path in
+            self?.editor.open(FileEntry(name: FilePaths.components(path).last ?? path, path: path, kind: .file))
+        }
+        if let fileSystem {
+            git.readFile = { path in try await fileSystem.read(path, limit: TextDocument.sizeLimit) }
+        }
+        git.showChanges = { [weak self] file, staged in
+            guard let self, let request = git.diffRequest(for: file, staged: staged) else { return }
+            editor.openDiff(path: request.path, subtitle: request.subtitle, canOpenFile: request.canOpenFile,
+                            load: request.load)
+        }
+        gitSubscription = $directory
+            .removeDuplicates()
+            .sink { [weak git] path in
+                MainActor.assumeIsolated { git?.directoryChanged(path) }
+            }
         subscription = terminal.$workingDirectory
             .removeDuplicates()
             .sink { [weak self] path in
@@ -50,6 +76,12 @@ final class FileExplorerModel: ObservableObject {
 
     var isRemote: Bool { fileSystem?.isRemote ?? false }
 
+    private static func gitRunner(_ fileSystem: any FileSystem) -> (any GitRunner)? {
+        if let remote = fileSystem as? RemoteFileSystem { return RemoteGitRunner(fileSystem: remote) }
+        if fileSystem is LocalFileSystem { return LocalGitRunner() }
+        return nil
+    }
+
     var visibleEntries: [FileEntry] {
         showHidden ? entries : entries.filter { !$0.isHidden }
     }
@@ -57,6 +89,7 @@ final class FileExplorerModel: ObservableObject {
     /// Al mostrarse se pone al día con la terminal; si aún no dijo dónde está, el home.
     func appear() {
         isVisible = true
+        defer { git.setVisibility(explorer: true, panel: panel == .git) }
         guard fileSystem != nil else { return }
         if error != nil {
             // Quedó esperando la conexión (o falló) mientras estaba oculto: reintenta.
@@ -70,6 +103,7 @@ final class FileExplorerModel: ObservableObject {
 
     func disappear() {
         isVisible = false
+        git.setVisibility(explorer: false, panel: false)
         retryTask?.cancel()
     }
 
