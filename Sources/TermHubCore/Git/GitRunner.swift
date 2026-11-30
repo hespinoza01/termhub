@@ -39,9 +39,6 @@ enum GitEnvironment {
     static let variables = [
         "GIT_TERMINAL_PROMPT=0",
         "GIT_OPTIONAL_LOCKS=0",
-        // Rutas literales: un archivo llamado `*` o `:(top)` no debe abarcar otros al
-        // preparar, descartar o borrar (los nombres vienen del repo, que puede ser hostil).
-        "GIT_LITERAL_PATHSPECS=1",
         "GIT_ASKPASS=/usr/bin/false",
         "SSH_ASKPASS=/usr/bin/false",
         "GIT_SSH_COMMAND=ssh -o BatchMode=yes",

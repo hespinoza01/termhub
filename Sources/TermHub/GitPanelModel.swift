@@ -71,6 +71,7 @@ final class GitPanelModel: ObservableObject {
             return
         }
         repository = nil
+        (status, commits, graph, phase) = (GitStatus(), [], [], .loading)
         // Un refresco en vuelo del repo anterior ya no debe aplicarse.
         generation += 1
         if explorerVisible { refresh() }

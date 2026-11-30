@@ -9,6 +9,10 @@ public struct GitRepository: Sendable {
     public let root: String
     /// Las operaciones de red pueden tardar (pull de un repo grande, push lento).
     static let networkTimeout: TimeInterval = 180
+    /// Rutas literales: un archivo llamado `*` o `:(top)` no debe abarcar otros al preparar,
+    /// descartar o borrar (los nombres vienen del repo, que puede ser hostil). Como opción y
+    /// no como variable de entorno: así no llega a los hooks, que sí usan globs.
+    static let literal = ["--literal-pathspecs"]
 
     init(runner: any GitRunner, root: String) {
         self.runner = runner
@@ -61,7 +65,7 @@ public struct GitRepository: Sendable {
 
     public func stage(_ paths: [String]) async throws {
         guard !paths.isEmpty else { return }
-        _ = try await git(["add", "-A", "--"] + paths)
+        _ = try await git(Self.literal + ["add", "-A", "--"] + paths)
     }
 
     public func stageAll() async throws {
@@ -73,17 +77,17 @@ public struct GitRepository: Sendable {
     public func unstage(_ paths: [String], hasHead: Bool) async throws {
         guard !paths.isEmpty else { return }
         if hasHead {
-            _ = try await git(["reset", "-q", "HEAD", "--"] + paths)
+            _ = try await git(Self.literal + ["reset", "-q", "HEAD", "--"] + paths)
         } else {
-            _ = try await git(["rm", "--cached", "-r", "-q", "--"] + paths)
+            _ = try await git(Self.literal + ["rm", "--cached", "-r", "-q", "--"] + paths)
         }
     }
 
     /// Descarta cambios del árbol de trabajo: los rastreados vuelven a lo del índice y los
     /// no rastreados se borran.
     public func discard(tracked: [String], untracked: [String]) async throws {
-        if !tracked.isEmpty { _ = try await git(["checkout", "-q", "--"] + tracked) }
-        if !untracked.isEmpty { _ = try await git(["clean", "-f", "-q", "--"] + untracked) }
+        if !tracked.isEmpty { _ = try await git(Self.literal + ["checkout", "-q", "--"] + tracked) }
+        if !untracked.isEmpty { _ = try await git(Self.literal + ["clean", "-f", "-q", "--"] + untracked) }
     }
 
     /// El mensaje va por stdin: nunca en la línea de comandos.
