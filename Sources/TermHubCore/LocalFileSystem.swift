@@ -113,6 +113,79 @@ public struct LocalFileSystem: FileSystem {
         }
     }
 
+    public func createFile(_ path: String) async throws {
+        let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard fd >= 0 else { throw Self.posix(errno, path: path) }
+        close(fd)
+    }
+
+    public func copy(_ path: String, to destination: String) async throws {
+        try Self.checkCopy(path, to: destination)
+        let fileManager = FileManager.default
+        guard try await !exists(destination) else { throw FileSystemError.alreadyExists(destination) }
+        // Temporal oculto junto al destino y rename sin pisar: una copia a medias (sin
+        // espacio, sin permiso) nunca queda con el nombre final.
+        let temporary = FilePaths.join(FilePaths.parent(destination),
+                                       ".\(FilePaths.components(destination).last ?? "copia").termhub-\(UUID().uuidString.prefix(8))")
+        do {
+            // copyItem copia los enlaces como enlaces (no sigue el destino).
+            try fileManager.copyItem(atPath: path, toPath: temporary)
+        } catch {
+            try? fileManager.removeItem(atPath: temporary)
+            throw Self.translate(error, path: path)
+        }
+        guard renamex_np(temporary, destination, UInt32(RENAME_EXCL)) == 0 else {
+            let code = errno
+            try? fileManager.removeItem(atPath: temporary)
+            throw Self.posix(code, path: code == EEXIST ? destination : path)
+        }
+    }
+
+    public func search(in directory: String, matching query: String, includeHidden: Bool,
+                       limit: Int) async throws -> FileSearchResult {
+        let root = URL(fileURLWithPath: directory, isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory) else {
+            throw FileSystemError.notFound(directory)
+        }
+        guard isDirectory.boolValue else { throw FileSystemError.notADirectory(directory) }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+        // Sin seguir enlaces: el enumerador no entra a una carpeta enlazada (no hay ciclos).
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: keys,
+            options: includeHidden ? [] : [.skipsHiddenFiles], errorHandler: { _, _ in true }) else {
+            throw FileSystemError.failed("No se pudo recorrer \(directory).")
+        }
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        var found: [FileEntry] = []
+        var truncated = false
+        let prefix = root.standardizedFileURL.path
+        while let url = enumerator.nextObject() as? URL {
+            try Task.checkCancellation()
+            let name = url.lastPathComponent
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            let isSymlink = values?.isSymbolicLink ?? false
+            let isFolder = !isSymlink && values?.isDirectory == true
+            if isFolder, Self.searchSkipped.contains(name) {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard needle.isEmpty || name.localizedCaseInsensitiveContains(needle) else { continue }
+            if found.count == limit {
+                truncated = true
+                break
+            }
+            // Ruta bajo `directory` tal como la escribió quien llama (sin resolver /private, etc.).
+            let full = url.standardizedFileURL.path
+            let relative = full.hasPrefix(prefix + "/") ? String(full.dropFirst(prefix.count + 1)) : name
+            let kind: FileEntry.Kind = isSymlink ? .other : isFolder ? .directory
+                : values?.isRegularFile == true ? .file : .other
+            found.append(FileEntry(name: name, path: FilePaths.join(directory, relative), kind: kind,
+                                   isSymlink: isSymlink))
+        }
+        return FileSearchResult(entries: found, truncated: truncated)
+    }
+
     static func posix(_ code: Int32, path: String) -> FileSystemError {
         switch code {
         case ENOENT: .notFound(path)

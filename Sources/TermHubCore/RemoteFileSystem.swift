@@ -112,6 +112,30 @@ public struct RemoteFileSystem: FileSystem {
         _ = try await run(Self.deleteScript(path, recursive: recursive), path: path)
     }
 
+    public func createFile(_ path: String) async throws {
+        _ = try await run(Self.createFileScript(path), path: path)
+    }
+
+    /// Hasta 10 minutos: copiar una carpeta grande en el servidor puede tardar.
+    public func copy(_ path: String, to destination: String) async throws {
+        try Self.checkCopy(path, to: destination)
+        do {
+            _ = try await run(Self.copyScript(path, to: destination), path: path, otherPaths: [destination],
+                              timeout: 600)
+        } catch FileSystemError.alreadyExists {
+            throw FileSystemError.alreadyExists(destination)
+        }
+    }
+
+    public func search(in directory: String, matching query: String, includeHidden: Bool,
+                       limit: Int) async throws -> FileSearchResult {
+        let output = try await run(Self.searchScript(directory, matching: query, includeHidden: includeHidden,
+                                                     limit: limit),
+                                   path: directory, otherPaths: [query])
+        let entries = Self.parseSearch(String(decoding: output, as: UTF8.self), directory: directory)
+        return FileSearchResult(entries: Array(entries.prefix(limit)), truncated: entries.count > limit)
+    }
+
     /// Marca la copia como descargada (`com.apple.quarantine`): Gatekeeper y las apps
     /// tratan lo que mandó el servidor como cualquier archivo bajado de internet.
     static func quarantine(_ url: URL) throws {
@@ -226,6 +250,74 @@ public struct RemoteFileSystem: FileSystem {
             """
     }
 
+    /// `set -C` (noclobber): la redirección falla si el archivo apareció entre el chequeo y la creación.
+    static func createFileScript(_ path: String) -> String {
+        let p = quoted(path)
+        return """
+            { [ -e \(p) ] || [ -L \(p) ]; } && exit \(Exit.exists)
+            ( set -C; : > \(p) ) || { { [ -e \(p) ] || [ -L \(p) ]; } && exit \(Exit.exists); exit 1; }
+            """
+    }
+
+    /// `cp -RP`: recursivo sin seguir enlaces (GNU y BSD); `-p` conserva modo y fechas. A un
+    /// temporal junto al destino y `mv` al final, solo si el destino sigue libre.
+    static func copyScript(_ path: String, to destination: String) -> String {
+        let (p, d) = (quoted(path), quoted(destination))
+        let temporary = quoted(FilePaths.join(FilePaths.parent(destination),
+                                              ".\(FilePaths.components(destination).last ?? "copia").termhub-copy"))
+        return """
+            [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
+            { [ -e \(d) ] || [ -L \(d) ]; } && exit \(Exit.exists)
+            t=\(temporary).$$
+            cp -RPp -- \(p) "$t" || { rm -rf -- "$t"; exit 1; }
+            { [ -e \(d) ] || [ -L \(d) ]; } && { rm -rf -- "$t"; exit \(Exit.exists); }
+            mv -- "$t" \(d) || { rm -rf -- "$t"; exit 1; }
+            """
+    }
+
+    /// `find -iname` con la consulta como texto literal (comodines escapados). `find` corta
+    /// con SIGPIPE cuando `head` ya tiene `limit + 1` líneas; el tipo de cada resultado se
+    /// mira después, solo para esas (sin `-printf`, que BSD no tiene). Salida: `d/`, `f/` o
+    /// `l/` + la ruta relativa (`./…`).
+    static func searchScript(_ directory: String, matching query: String, includeHidden: Bool,
+                             limit: Int) -> String {
+        let p = quoted(directory)
+        var literal = ""
+        for character in query.trimmingCharacters(in: .whitespaces) {
+            if "\\*?[".contains(character) { literal.append("\\") }
+            literal.append(character)
+        }
+        let pattern = quoted("*" + literal + "*")
+        let skipped = searchSkipped.sorted().map { "-name \(quoted($0))" }.joined(separator: " -o ")
+        let hidden = includeHidden ? "" : " -o -name '.*'"
+        return """
+            [ -e \(p) ] || exit \(Exit.notFound)
+            [ -d \(p) ] || exit \(Exit.notADirectory)
+            cd -- \(p) || exit 1
+            find . -mindepth 1 \\( \(skipped)\(hidden) \\) -prune -o -iname \(pattern) -print 2>/dev/null \\
+              | head -n \(limit + 1) \\
+              | while IFS= read -r f; do
+                  if [ -L "$f" ]; then t=l; elif [ -d "$f" ]; then t=d; else t=f; fi
+                  printf '%s/%s\\n' "$t" "$f"
+                done
+            """
+    }
+
+    static func parseSearch(_ output: String, directory: String) -> [FileEntry] {
+        output.split(separator: "\n").compactMap { line -> FileEntry? in
+            guard line.count > 4, line.dropFirst().hasPrefix("/./") else { return nil }
+            let relative = String(line.dropFirst(4))
+            let name = FilePaths.components(relative).last ?? relative
+            let kind: FileEntry.Kind = switch line.first {
+            case "d": .directory
+            case "f": .file
+            default: .other
+            }
+            return FileEntry(name: name, path: FilePaths.join(directory, relative), kind: kind,
+                             isSymlink: line.first == "l")
+        }
+    }
+
     /// Un salto de línea (o NUL, ESC…) en una ruta no debe llegar a un comando: los
     /// nombres vienen del servidor y del OSC 7 remoto, así que no son de fiar.
     static func isCommandSafe(_ text: String) -> Bool {
@@ -247,9 +339,11 @@ public struct RemoteFileSystem: FileSystem {
 
     /// Ejecuta `script` con `/bin/sh` en el servidor (cualquiera sea el shell de login)
     /// y devuelve stdout. Se corta a los 60 s.
-    private func run(_ script: String, path: String? = nil, input: Data = Data()) async throws -> Data {
-        let arguments = try sshArguments(script, paths: path.map { [$0] } ?? [])
-        let result = try await Self.execute("/usr/bin/ssh", arguments: arguments, input: input)
+    /// `path` va en los mensajes de error; `otherPaths` (y `path`) deben ser seguras para el comando.
+    private func run(_ script: String, path: String? = nil, otherPaths: [String] = [], input: Data = Data(),
+                     timeout: TimeInterval = 60) async throws -> Data {
+        let arguments = try sshArguments(script, paths: (path.map { [$0] } ?? []) + otherPaths)
+        let result = try await Self.execute("/usr/bin/ssh", arguments: arguments, input: input, timeout: timeout)
         let stderr = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard result.status == 0 else { throw Self.error(status: result.status, stderr: stderr, path: path) }
         guard let marker = result.stdout.range(of: Self.outputMarker) else {

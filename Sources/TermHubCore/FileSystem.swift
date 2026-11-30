@@ -89,11 +89,45 @@ public protocol FileSystem: Sendable {
     /// Borra un archivo o enlace; una carpeta solo si está vacía, salvo con `recursive`.
     /// Nunca borra `/`.
     func delete(_ path: String, recursive: Bool) async throws
+    /// Crea un archivo vacío; lanza `alreadyExists` si ya hay algo con ese nombre.
+    func createFile(_ path: String) async throws
+    /// Copia un archivo o una carpeta (con todo su contenido) sin pisar: lanza
+    /// `alreadyExists` si el destino existe. Los enlaces se copian como enlaces, nunca lo
+    /// que apuntan. Se copia a un temporal y se renombra al final: si falla a medias, no
+    /// queda nada con el nombre destino.
+    func copy(_ path: String, to destination: String) async throws
+    /// Busca por nombre (subcadena, sin distinguir mayúsculas) en `directory` y sus
+    /// subcarpetas. Nunca entra a `.git` ni `node_modules`, ni a ocultos salvo con
+    /// `includeHidden`. A lo más `limit` resultados; `truncated` si había más.
+    func search(in directory: String, matching query: String, includeHidden: Bool,
+                limit: Int) async throws -> FileSearchResult
+}
+
+/// Resultado de `FileSystem.search`.
+public struct FileSearchResult: Equatable, Sendable {
+    public let entries: [FileEntry]
+    public let truncated: Bool
+
+    public init(entries: [FileEntry], truncated: Bool) {
+        self.entries = entries
+        self.truncated = truncated
+    }
 }
 
 extension FileSystem {
     /// `/` o una ruta vacía: ningún borrado la acepta.
     static func isProtectedFromDeletion(_ path: String) -> Bool {
         FilePaths.normalized(path) == "/" || path.isEmpty
+    }
+
+    /// Carpetas que la búsqueda nunca recorre (enormes y sin interés al buscar por nombre).
+    static var searchSkipped: Set<String> { [".git", "node_modules"] }
+
+    /// Copiar una carpeta dentro de sí misma no terminaría nunca.
+    static func checkCopy(_ path: String, to destination: String) throws {
+        let (source, target) = (FilePaths.normalized(path), FilePaths.normalized(destination))
+        if target == source || target.hasPrefix(source == "/" ? "/" : source + "/") {
+            throw FileSystemError.failed("No se puede copiar una carpeta dentro de sí misma.")
+        }
     }
 }
