@@ -26,6 +26,8 @@ struct ContentView: View {
         .onChange(of: store.selectedTab) { _, tab in
             if tab == .hosts { store.focusSearch() }
         }
+        // Conflictos de transferencias: desde la sección SFTP o desde el panel de una pestaña.
+        .modifier(ConflictPresenter(sftp: store.sftp))
         .alert("TermHub", isPresented: Binding(
             get: { store.lastError != nil },
             set: { if !$0 { store.lastError = nil } }
@@ -33,6 +35,20 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(store.lastError ?? "")
+        }
+    }
+}
+
+private struct ConflictPresenter: ViewModifier {
+    @ObservedObject var sftp: SFTPService
+
+    func body(content: Content) -> some View {
+        // Binding propio: si la hoja se cierra sin responder (Esc), SwiftUI pone `nil` y eso
+        // se traduce en "saltar"; así la pregunta pendiente se responde y la cola sigue.
+        content.sheet(item: Binding(get: { sftp.pendingConflict }, set: { value in
+            if value == nil, sftp.pendingConflict != nil { sftp.resolveConflict(.init(choice: .skip, applyToAll: false)) }
+        })) { pending in
+            ConflictSheet(job: pending.job) { sftp.resolveConflict($0) }
         }
     }
 }

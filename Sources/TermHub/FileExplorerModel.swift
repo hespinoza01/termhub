@@ -266,6 +266,71 @@ final class FileExplorerModel: ObservableObject {
         }
     }
 
+    // MARK: - Transferencias (pestañas remotas)
+
+    /// Cola compartida con la sección SFTP; solo en pestañas remotas con ControlMaster.
+    private(set) var sftp: SFTPService?
+    private(set) var endpoint: TransferEndpoint?
+    /// Abre la sección SFTP para ver toda la cola.
+    var showAllTransfers: (() -> Void)?
+    /// Bajadas que al terminar se muestran en Finder (rutas de origen).
+    private var revealOnFinish: Set<String> = []
+    private var finishedSubscription: AnyCancellable?
+
+    var canTransfer: Bool { sftp != nil && endpoint != nil }
+
+    func enableTransfers(_ sftp: SFTPService, endpoint: TransferEndpoint) {
+        self.sftp = sftp
+        self.endpoint = endpoint
+        finishedSubscription = sftp.finished.sink { [weak self] job in
+            MainActor.assumeIsolated { self?.transferFinished(job) }
+        }
+    }
+
+    /// Sube archivos o carpetas de este Mac a `directory` (por defecto, la carpeta a la vista).
+    func upload(_ urls: [URL], to directory: String? = nil) {
+        guard let sftp, let endpoint, let target = directory ?? self.directory, !urls.isEmpty else { return }
+        sftp.transfer(urls.map(FileEntry.local), from: .local, to: endpoint, directory: target)
+        notice = urls.count == 1 ? "Subiendo \(urls[0].lastPathComponent)…" : "Subiendo \(urls.count) elementos…"
+    }
+
+    func chooseAndUpload(to directory: String? = nil) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Subir"
+        panel.message = "Se sube a \(directory ?? self.directory ?? "la carpeta actual") del servidor."
+        guard panel.runModal() == .OK else { return }
+        upload(panel.urls, to: directory)
+    }
+
+    /// Baja a Descargas (o a `folder`) y al terminar lo muestra en Finder.
+    func download(_ entry: FileEntry, to folder: URL? = nil) {
+        guard let sftp, let endpoint,
+              let target = folder ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
+        revealOnFinish.insert(entry.path)
+        sftp.transfer([entry], from: endpoint, to: .local, directory: target.path)
+        notice = "Bajando \(entry.name) a \(target.lastPathComponent)…"
+    }
+
+    func chooseFolderAndDownload(_ entry: FileEntry) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Descargar aquí"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        download(entry, to: folder)
+    }
+
+    private func transferFinished(_ job: TransferJob) {
+        if job.to == endpoint, job.destinationDirectory == directory { refresh() }
+        if job.from == endpoint, job.to.isLocal, revealOnFinish.remove(job.source) != nil {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: job.destination)])
+        }
+    }
+
     /// Datos para arrastrar: archivo local como file URL (Finder, otras apps y la
     /// terminal lo aceptan); remoto como texto con la ruta ya escapada.
     func itemProvider(for entry: FileEntry) -> NSItemProvider {

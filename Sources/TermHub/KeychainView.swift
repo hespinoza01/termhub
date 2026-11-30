@@ -298,6 +298,18 @@ private struct TermHubKeysPane: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.1)))
             }
             if let error = agent.lastError { Text(error).font(.callout).foregroundStyle(.red) }
+            if agent.approvalsCount > 0 {
+                HStack {
+                    Image(systemName: "clock.badge.checkmark").foregroundStyle(Theme.accent)
+                    Text(agent.approvalsCount == 1 ? "1 aprobación recordada: esa llave firma sin preguntar hasta que venza."
+                         : "\(agent.approvalsCount) aprobaciones recordadas: esas llaves firman sin preguntar hasta que venzan.")
+                    Spacer()
+                    Button("Olvidar aprobaciones") { agent.forgetApprovals() }
+                }
+                .font(.callout)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.1)))
+            }
             // Arriba de la lista: con muchas llaves, al final quedaba fuera de la vista.
             backup
             if agent.keys.isEmpty {

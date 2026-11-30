@@ -1,0 +1,592 @@
+import AppKit
+import SwiftUI
+import TermHubCore
+import UniformTypeIdentifiers
+
+/// Sección SFTP: dos paneles, cada uno con este Mac o un host guardado (como Termius), y la
+/// cola abajo. Entre dos servidores los bytes pasan por este Mac, en streaming.
+struct SFTPView: View {
+    @EnvironmentObject private var store: SessionStore
+    @ObservedObject var sftp: SFTPService
+    @StateObject private var left = DirectoryPaneModel()
+    @StateObject private var right = DirectoryPaneModel()
+    /// "local", "host:<alias>" o "" (sin elegir).
+    @AppStorage("sftpLeft") private var leftKey = "local"
+    @AppStorage("sftpRight") private var rightKey = ""
+    @State private var showQueue = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                side(.left)
+                transferButtons
+                side(.right)
+            }
+            Divider()
+            TransferQueueView(sftp: sftp, expanded: $showQueue)
+        }
+        .onAppear {
+            if left.fileSystem == nil { open(.left, key: leftKey) }
+            if right.fileSystem == nil { open(.right, key: rightKey) }
+        }
+        .onReceive(sftp.finished) { job in
+            for side in PaneSide.allCases where endpoint(side) == job.to && model(side).directory == job.destinationDirectory {
+                model(side).refresh()
+            }
+        }
+    }
+
+    private func side(_ side: PaneSide) -> some View {
+        let endpoint = endpoint(side)
+        return VStack(spacing: 0) {
+            paneBar(side)
+            FilePane(model: model(side), side: side, endpoint: endpoint, hosts: store.hosts.map(\.alias),
+                     onChoose: { open(side, key: $0) },
+                     onDropPaths: { from, sourceKey, paths in
+                         // El panel de origen pudo cambiar de host mientras se arrastraba.
+                         guard key(from) == sourceKey else { return }
+                         copy(paths: paths, from: from, to: side)
+                     },
+                     onDropURLs: { urls in copyLocal(urls, to: side) },
+                     onRetry: { open(side, key: key(side)) })
+        }
+    }
+
+    private func paneBar(_ side: PaneSide) -> some View {
+        HStack(spacing: 8) {
+            EndpointMenu(selection: key(side), hosts: store.hosts.map(\.alias)) { open(side, key: $0) }
+                .frame(maxWidth: 220, alignment: .leading)
+            if case .host(let alias) = endpoint(side) { ConnectionStatus(state: sftp.state(of: alias)) }
+            Spacer()
+            if !key(side).isEmpty {
+                Button { open(side, key: "") } label: { Image(systemName: "xmark.circle") }
+                    .buttonStyle(.borderless).help("Cerrar este panel")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 36)
+        .background(Theme.sidebar)
+    }
+
+    private var transferButtons: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Button { copySelection(from: .left, to: .right) } label: { Image(systemName: "arrow.right") }
+                .help(help(from: .left, to: .right))
+                .disabled(!canCopy(from: .left, to: .right))
+            Button { copySelection(from: .right, to: .left) } label: { Image(systemName: "arrow.left") }
+                .help(help(from: .right, to: .left))
+                .disabled(!canCopy(from: .right, to: .left))
+            Spacer()
+        }
+        .buttonStyle(.bordered)
+        .padding(.horizontal, 6)
+        .background(Theme.sidebar)
+    }
+
+    // MARK: Paneles
+
+    private func model(_ side: PaneSide) -> DirectoryPaneModel { side == .left ? left : right }
+    private func key(_ side: PaneSide) -> String { side == .left ? leftKey : rightKey }
+    private func endpoint(_ side: PaneSide) -> TransferEndpoint? { Self.endpoint(key(side)) }
+
+    static func endpoint(_ key: String) -> TransferEndpoint? {
+        if key == "local" { return .local }
+        if key.hasPrefix("host:"), case let alias = String(key.dropFirst(5)), !alias.isEmpty { return .host(alias) }
+        return nil
+    }
+
+    private func open(_ side: PaneSide, key: String) {
+        if side == .left { leftKey = key } else { rightKey = key }
+        sftp.activeHosts = Set([leftKey, rightKey].compactMap {
+            if case .host(let alias) = Self.endpoint($0) { alias } else { nil }
+        })
+        let model = model(side)
+        model.attach(nil)
+        switch Self.endpoint(key) {
+        case .local: model.attach(LocalFileSystem())
+        case .host(let alias):
+            Task {
+                do {
+                    let fileSystem = try await sftp.remoteFileSystem(alias)
+                    // Si mientras conectaba se eligió otra cosa en este panel, ya no es la suya.
+                    guard self.key(side) == key else { return }
+                    model.attach(fileSystem)
+                } catch {
+                    guard self.key(side) == key else { return }
+                    model.error = (error as? FileSystemError)?.message ?? error.localizedDescription
+                }
+            }
+        case .tab, nil: break
+        }
+    }
+
+    // MARK: Copiar
+
+    private func canCopy(from: PaneSide, to: PaneSide) -> Bool {
+        guard let source = endpoint(from), let target = endpoint(to), source != target else { return false }
+        return !model(from).selectedEntries.isEmpty && model(to).fileSystem != nil && !model(to).directory.isEmpty
+    }
+
+    private func help(from: PaneSide, to: PaneSide) -> String {
+        guard let source = endpoint(from), let target = endpoint(to) else { return "Elige qué abrir en los dos paneles" }
+        if source == target { return "Los dos paneles muestran lo mismo" }
+        let relay = !source.isLocal && !target.isLocal ? " (pasa por este Mac)" : ""
+        return "Copiar lo seleccionado de \(source.label) a \(target.label)\(relay)"
+    }
+
+    private func copySelection(from: PaneSide, to: PaneSide) {
+        guard canCopy(from: from, to: to), let source = endpoint(from), let target = endpoint(to) else { return }
+        sftp.transfer(model(from).selectedEntries, from: source, to: target, directory: model(to).directory)
+        showQueue = true
+    }
+
+    /// Arrastre entre paneles: las rutas del panel `from`, tal como las lista.
+    private func copy(paths: [String], from: PaneSide, to: PaneSide) {
+        guard from != to, let source = endpoint(from), let target = endpoint(to), source != target,
+              !model(to).directory.isEmpty else { return }
+        let entries = model(from).visibleEntries.filter { paths.contains($0.path) }
+        guard !entries.isEmpty else { return }
+        sftp.transfer(entries, from: source, to: target, directory: model(to).directory)
+        showQueue = true
+    }
+
+    /// Archivos de Finder (o del panel local) soltados en un panel remoto: subida.
+    private func copyLocal(_ urls: [URL], to side: PaneSide) {
+        guard let target = endpoint(side), !target.isLocal, !model(side).directory.isEmpty, !urls.isEmpty else { return }
+        sftp.transfer(urls.map(FileEntry.local), from: .local, to: target, directory: model(side).directory)
+        showQueue = true
+    }
+}
+
+enum PaneSide: String, CaseIterable { case left, right }
+
+extension FileEntry {
+    /// Entrada de un archivo local soltado desde Finder.
+    static func local(_ url: URL) -> FileEntry {
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+        let isDirectory = values?.isDirectory == true
+        return FileEntry(name: url.lastPathComponent, path: url.path, kind: isDirectory ? .directory : .file,
+                         isSymlink: false, size: isDirectory ? nil : values?.fileSize.map(Int64.init), modified: nil,
+                         permissions: nil)
+    }
+}
+
+/// Menú "Este Mac / hosts" de un panel.
+private struct EndpointMenu: View {
+    let selection: String
+    let hosts: [String]
+    let choose: (String) -> Void
+
+    var body: some View {
+        Menu {
+            Button { choose("local") } label: { Label("Este Mac", systemImage: "laptopcomputer") }
+            if !hosts.isEmpty { Divider() }
+            ForEach(hosts, id: \.self) { alias in
+                Button { choose("host:" + alias) } label: { Label(alias, systemImage: "server.rack") }
+            }
+        } label: {
+            Label(title, systemImage: icon).lineLimit(1)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private var title: String {
+        switch SFTPView.endpoint(selection) {
+        case .local: "Este Mac"
+        case .host(let alias): alias
+        default: "Elegir host"
+        }
+    }
+
+    private var icon: String {
+        switch SFTPView.endpoint(selection) {
+        case .local: "laptopcomputer"
+        case .host: "server.rack"
+        default: "plus.circle"
+        }
+    }
+}
+
+private struct ConnectionStatus: View {
+    let state: MasterConnection.State
+
+    var body: some View {
+        switch state {
+        case .ready: Label("Conectado", systemImage: "circle.fill").foregroundStyle(.green).font(.system(size: 11))
+        case .connecting: Label("Conectando…", systemImage: "circle.dotted").foregroundStyle(.orange).font(.system(size: 11))
+        case .failed(let reason): Label(reason, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                .font(.system(size: 11)).lineLimit(1).help(reason)
+        case .closed: EmptyView()
+        }
+    }
+}
+
+// MARK: - Panel
+
+/// Prefijo del texto que arrastra un panel remoto: `termhub-sftp:<left|right>`, en la línea
+/// siguiente el extremo (`host:<alias>`) y luego las rutas, una por línea.
+private let dragPrefix = "termhub-sftp:"
+
+private struct FilePane: View {
+    @ObservedObject var model: DirectoryPaneModel
+    let side: PaneSide
+    let endpoint: TransferEndpoint?
+    let hosts: [String]
+    let onChoose: (String) -> Void
+    let onDropPaths: (PaneSide, String, [String]) -> Void
+    let onDropURLs: ([URL]) -> Void
+    let onRetry: () -> Void
+    private var isRemote: Bool { endpoint.map { !$0.isLocal } ?? false }
+    private var endpointKey: String? {
+        switch endpoint {
+        case .local: "local"
+        case .host(let alias): "host:" + alias
+        default: nil
+        }
+    }
+    @State private var creatingFolder = false
+    @State private var renaming: FileEntry?
+    @State private var newName = ""
+    @State private var deleting: [FileEntry] = []
+    @State private var dropTargeted = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            if let message = model.operationError {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(message).lineLimit(2)
+                    Spacer()
+                    Button { model.operationError = nil } label: { Image(systemName: "xmark") }.buttonStyle(.borderless)
+                }
+                .font(.system(size: 11))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.orange.opacity(0.12))
+            }
+            columns
+            Divider()
+            content
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.accent, lineWidth: dropTargeted ? 2 : 0))
+        .onDrop(of: [.fileURL, .plainText], isTargeted: $dropTargeted, perform: drop)
+        .alert("Nueva carpeta", isPresented: $creatingFolder) {
+            TextField("Nombre", text: $newName)
+            Button("Crear") { let name = newName; Task { await model.makeDirectory(named: name) } }
+            Button("Cancelar", role: .cancel) {}
+        }
+        .alert("Renombrar", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Nombre", text: $newName)
+            Button("Renombrar") {
+                if let entry = renaming { let name = newName; Task { await model.rename(entry, to: name) } }
+            }
+            Button("Cancelar", role: .cancel) {}
+        }
+        .confirmationDialog(deleteTitle, isPresented: Binding(get: { !deleting.isEmpty }, set: { if !$0 { deleting = [] } })) {
+            Button("Borrar", role: .destructive) { let targets = deleting; Task { await model.delete(targets) } }
+        } message: {
+            Text(deleting.contains { $0.kind == .directory }
+                 ? "Las carpetas se borran con todo su contenido. No se puede deshacer."
+                 : "No se puede deshacer.")
+        }
+    }
+
+    private var deleteTitle: String {
+        deleting.count == 1 ? "¿Borrar «\(deleting[0].name)»?" : "¿Borrar \(deleting.count) elementos?"
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            Text(model.directory).font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
+                .lineLimit(1).truncationMode(.head).textSelection(.enabled)
+            Spacer()
+            Group {
+                Button { model.goUp() } label: { Image(systemName: "arrow.up") }.help("Carpeta superior")
+                Button { model.showHidden.toggle() } label: {
+                    Image(systemName: model.showHidden ? "eye" : "eye.slash")
+                }.help(model.showHidden ? "Ocultar archivos ocultos" : "Mostrar archivos ocultos")
+                Button { newName = ""; creatingFolder = true } label: { Image(systemName: "folder.badge.plus") }
+                    .help("Nueva carpeta")
+                Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }.help("Recargar")
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.fileSystem == nil)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+    }
+
+    private var columns: some View {
+        HStack {
+            Text("Nombre").frame(maxWidth: .infinity, alignment: .leading)
+            Text("Tamaño").frame(width: 80, alignment: .trailing)
+            Text("Modificado").frame(width: 130, alignment: .leading)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(Theme.secondaryText)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if endpoint == nil {
+            VStack(spacing: 12) {
+                Image(systemName: "folder.fill").font(.system(size: 26)).foregroundStyle(Theme.secondaryText)
+                    .frame(width: 60, height: 60).background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 14))
+                Text("Conectar a un host").font(.headline)
+                Text("Elige este Mac o un host guardado para ver sus archivos.\nTermHub abre su propia conexión.")
+                    .multilineTextAlignment(.center).foregroundStyle(Theme.secondaryText).font(.system(size: 12))
+                EndpointMenu(selection: "", hosts: hosts, choose: onChoose)
+                    .padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 8))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let error = model.error {
+            ContentUnavailableView {
+                Label("No se pudo abrir", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(error)
+            } actions: {
+                Button("Reintentar", action: onRetry)
+            }
+            .frame(maxHeight: .infinity)
+        } else if model.fileSystem == nil || (model.isLoading && model.entries.isEmpty) {
+            ProgressView().frame(maxHeight: .infinity)
+        } else if model.visibleEntries.isEmpty {
+            Text("Carpeta vacía").foregroundStyle(Theme.secondaryText).frame(maxHeight: .infinity)
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(model.visibleEntries) { entry in
+                        PaneRow(entry: entry, isSelected: model.selection.contains(entry.path))
+                            .onTapGesture(count: 2) { model.activate(entry) }
+                            .simultaneousGesture(TapGesture().onEnded { select(entry) })
+                            .onDrag { dragProvider(for: entry) }
+                            .contextMenu { menu(for: entry) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func menu(for entry: FileEntry) -> some View {
+        let targets = model.selection.contains(entry.path) ? model.selectedEntries : [entry]
+        if entry.kind == .directory { Button("Abrir") { model.activate(entry) } }
+        Button("Renombrar…") { newName = entry.name; renaming = entry }
+        Button("Nueva carpeta…") { newName = ""; creatingFolder = true }
+        if !isRemote {
+            Button("Mostrar en Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.path)]) }
+        }
+        Button("Copiar ruta") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(entry.path, forType: .string)
+        }
+        Divider()
+        Button(targets.count > 1 ? "Borrar \(targets.count) elementos…" : "Borrar…", role: .destructive) { deleting = targets }
+    }
+
+    /// Clic: solo ese; ⌘-clic: agrega o quita; ⇧-clic: rango desde el último.
+    private func select(_ entry: FileEntry) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.command) {
+            if model.selection.contains(entry.path) { model.selection.remove(entry.path) } else { model.selection.insert(entry.path) }
+        } else if flags.contains(.shift), let anchor = model.visibleEntries.firstIndex(where: { model.selection.contains($0.path) }),
+                  let index = model.visibleEntries.firstIndex(of: entry) {
+            model.selection = Set(model.visibleEntries[min(anchor, index)...max(anchor, index)].map(\.path))
+        } else {
+            model.selection = [entry.path]
+        }
+    }
+
+    /// Local: archivo real (Finder y el panel remoto lo aceptan). Remoto: rutas como texto marcado.
+    private func dragProvider(for entry: FileEntry) -> NSItemProvider {
+        let paths = model.selection.contains(entry.path) ? model.selectedEntries.map(\.path) : [entry.path]
+        if isRemote {
+            let header = dragPrefix + side.rawValue + "\n" + (endpointKey ?? "") + "\n"
+            return NSItemProvider(object: (header + paths.joined(separator: "\n")) as NSString)
+        }
+        return NSItemProvider(object: URL(fileURLWithPath: entry.path) as NSURL)
+    }
+
+    /// Archivos de Finder o del panel local → subida (si este panel es remoto). Texto de otro
+    /// panel remoto → copia desde ese panel (bajada o entre servidores).
+    private func drop(_ providers: [NSItemProvider]) -> Bool {
+        guard endpoint != nil else { return false }
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        if !fileProviders.isEmpty {
+            guard isRemote else { return false }
+            Task {
+                var urls: [URL] = []
+                for provider in fileProviders {
+                    if let data = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? Data,
+                       let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+                        urls.append(url)
+                    }
+                }
+                await MainActor.run { onDropURLs(urls) }
+            }
+            return true
+        }
+        guard let provider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return false }
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let text = object as? String, text.hasPrefix(dragPrefix) else { return }
+            var lines = text.dropFirst(dragPrefix.count).split(separator: "\n").map(String.init)
+            guard lines.count >= 2, let from = PaneSide(rawValue: lines.removeFirst()) else { return }
+            let sourceKey = lines.removeFirst()
+            Task { @MainActor in onDropPaths(from, sourceKey, lines) }
+        }
+        return true
+    }
+}
+
+private struct PaneRow: View {
+    let entry: FileEntry
+    let isSelected: Bool
+
+    var body: some View {
+        HStack {
+            Label {
+                Text(entry.name).lineLimit(1).truncationMode(.middle)
+            } icon: {
+                Image(systemName: entry.kind == .directory ? "folder.fill" : (entry.isSymlink ? "link" : "doc"))
+                    .foregroundStyle(entry.kind == .directory ? Theme.accent : Theme.secondaryText)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Text(entry.kind == .directory ? "—" : entry.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "")
+                .frame(width: 80, alignment: .trailing)
+            Text(entry.modified?.formatted(date: .abbreviated, time: .shortened) ?? "")
+                .frame(width: 130, alignment: .leading)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(entry.isHidden ? Theme.secondaryText : .primary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3)
+        .background(isSelected ? Theme.accent.opacity(0.25) : .clear)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Cola
+
+private struct TransferQueueView: View {
+    @ObservedObject var sftp: SFTPService
+    @Binding var expanded: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { expanded.toggle() } label: {
+                    Label("Transferencias", systemImage: expanded ? "chevron.down" : "chevron.up")
+                }
+                .buttonStyle(.borderless)
+                Text(summary).foregroundStyle(Theme.secondaryText)
+                Spacer()
+                if sftp.jobs.contains(where: \.state.isFinished) {
+                    Button("Limpiar terminadas") { sftp.clearFinished() }.buttonStyle(.borderless)
+                }
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            if expanded, !sftp.jobs.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(sftp.jobs) { job in TransferRow(job: job) { sftp.cancel(job.id) } }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                }
+                .frame(height: min(CGFloat(sftp.jobs.count) * 44 + 8, 180))
+            }
+        }
+        .background(Theme.sidebar)
+    }
+
+    private var summary: String {
+        let active = sftp.jobs.filter { !$0.state.isFinished }.count
+        return active == 0 ? (sftp.jobs.isEmpty ? "Sin transferencias" : "Todo terminado") : "\(active) en curso"
+    }
+}
+
+struct TransferRow: View {
+    let job: TransferJob
+    let cancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(Theme.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(job.name) · \(job.from.label) → \(job.to.label):\(job.destination)")
+                    .font(.system(size: 11)).lineLimit(1).truncationMode(.middle).help(job.destination)
+                switch job.state {
+                case .running(let bytes, let total, let speed):
+                    if let total, total > 0 {
+                        ProgressView(value: min(Double(bytes) / Double(total), 1))
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
+                    }
+                    Text(detail(bytes: bytes, total: total, speed: speed)).font(.system(size: 10)).foregroundStyle(Theme.secondaryText)
+                case .queued: Text("En cola").font(.system(size: 10)).foregroundStyle(Theme.secondaryText)
+                case .done: Text("Listo").font(.system(size: 10)).foregroundStyle(.green)
+                case .skipped: Text("Saltado (ya existía)").font(.system(size: 10)).foregroundStyle(Theme.secondaryText)
+                case .cancelled: Text("Cancelado").font(.system(size: 10)).foregroundStyle(Theme.secondaryText)
+                case .failed(let reason): Text(reason).font(.system(size: 10)).foregroundStyle(.red).lineLimit(2)
+                }
+            }
+            Spacer()
+            if !job.state.isFinished {
+                Button(action: cancel) { Image(systemName: "xmark.circle.fill") }.buttonStyle(.borderless).help("Cancelar")
+            }
+        }
+    }
+
+    private var icon: String {
+        switch job.direction {
+        case .upload: "arrow.up.circle"
+        case .download: "arrow.down.circle"
+        case .relay: "arrow.left.arrow.right.circle"
+        }
+    }
+
+    private func detail(bytes: Int64, total: Int64?, speed: Double) -> String {
+        let done = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let rate = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s"
+        guard let total else { return "\(done) · \(rate)" }
+        return "\(done) de \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file)) · \(rate)"
+    }
+}
+
+// MARK: - Conflicto
+
+struct ConflictSheet: View {
+    let job: TransferJob
+    let decide: (ConflictDecision) -> Void
+    @State private var applyToAll = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("«\(job.destinationName)» ya existe").font(.headline)
+            Text("En \(job.destinationDirectory) de \(job.to.label) ya hay "
+                 + "\(job.isDirectory ? "una carpeta" : "un archivo") con ese nombre.")
+                .foregroundStyle(Theme.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Aplicar a todos los conflictos de esta tanda", isOn: $applyToAll)
+            HStack {
+                Button("Saltar") { decide(.init(choice: .skip, applyToAll: applyToAll)) }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Mantener ambos") { decide(.init(choice: .keepBoth, applyToAll: applyToAll)) }
+                Button("Reemplazar", role: .destructive) { decide(.init(choice: .replace, applyToAll: applyToAll)) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .interactiveDismissDisabled()
+    }
+}

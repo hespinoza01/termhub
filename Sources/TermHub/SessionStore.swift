@@ -136,6 +136,8 @@ final class SessionStore: ObservableObject {
     private let catalog: HostCatalog
     /// Túneles de Port Forwarding.
     let tunnels: TunnelService
+    /// Sección SFTP: conexiones propias y cola de transferencias.
+    let sftp = SFTPService()
     private var didStartTunnels = false
     private var reloadGeneration = 0
     private var didOpenStartupTerminal = false
@@ -150,6 +152,7 @@ final class SessionStore: ObservableObject {
         tunnels = TunnelService(catalog: catalog)
         tunnels.knownAliases = { [unowned self] in Set(hosts.map(\.alias)) }
         tunnels.passwordHost = { [unowned self] alias in managedHosts.first { $0.alias == alias && $0.passwordAuth } }
+        sftp.passwordHost = { [unowned self] alias in managedHosts.first { $0.alias == alias && $0.passwordAuth } }
         sync()
         reloadHosts()
         agent.start()
@@ -407,6 +410,15 @@ final class SessionStore: ObservableObject {
         session.onWrappedCommandExit { [weak self] in
             DispatchQueue.main.async { self?.close(id) }
         }
+        // Panel de archivos de una pestaña remota: sube y baja por su propia conexión.
+        if let remote = fileSystem as? RemoteFileSystem {
+            sftp.register(tab: id, fileSystem: remote)
+            session.explorer.enableTransfers(sftp, endpoint: .tab(id, label: title))
+            session.explorer.showAllTransfers = { [weak self] in
+                self?.section = .sftp
+                self?.selectedTab = .hosts
+            }
+        }
         sessions.append(session)
         selectedTab = .session(session.id)
     }
@@ -419,6 +431,7 @@ final class SessionStore: ObservableObject {
         let current: UUID? = if case let .session(selected) = selectedTab { selected } else { nil }
         let next = selectionAfterClosing(id, in: ids, selected: current)
         sessions.removeAll { $0.id == id }
+        sftp.unregister(tab: id)
         if current == id { selectedTab = next.map(AppTab.session) ?? .hosts }
     }
 
@@ -447,7 +460,8 @@ final class SessionStore: ObservableObject {
             return alert.runModal() == .alertFirstButtonReturn
         }
         let activeTunnels = tunnels.activeCount
-        guard sessions.count > 1 || sessions.contains(where: { !$0.isLocal }) || activeTunnels > 0 else { return true }
+        guard sessions.count > 1 || sessions.contains(where: { !$0.isLocal }) || activeTunnels > 0
+            || sftp.hasActiveTransfers else { return true }
         let alert = NSAlert()
         alert.messageText = "¿Salir de TermHub?"
         var parts: [String] = []
@@ -455,6 +469,7 @@ final class SessionStore: ObservableObject {
             parts.append(sessions.count == 1 ? "1 sesión abierta" : "\(sessions.count) sesiones abiertas")
         }
         if activeTunnels > 0 { parts.append(activeTunnels == 1 ? "1 túnel activo" : "\(activeTunnels) túneles activos") }
+        if sftp.hasActiveTransfers { parts.append("transferencias SFTP en curso") }
         alert.informativeText = "Hay " + parts.joined(separator: " y ") + "; se cerrarán."
         alert.addButton(withTitle: "Salir")
         alert.addButton(withTitle: "Cancelar")

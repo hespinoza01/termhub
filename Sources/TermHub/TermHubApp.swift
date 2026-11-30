@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         // Los túneles no sobreviven a la app.
         store?.tunnels.stopAll()
+        store?.sftp.closeAll()
         store?.agent.stop()
     }
 

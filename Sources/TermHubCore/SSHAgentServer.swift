@@ -16,12 +16,18 @@ public final class SSHAgentServer: @unchecked Sendable {
         /// ssh ligó la conexión a su sesión (`session-bind@openssh.com`) para autenticarse
         /// él mismo, sin reenvío. `false` si no lo hizo o si llegó por `ForwardAgent`.
         public var boundForAuthentication = false
+        /// Ejecutable del proceso conectado, leído al aceptar la conexión (para recordar la
+        /// aprobación por llave y programa). `nil` si no se pudo leer.
+        public var peerExecutable: String? = nil
+        /// La conexión llegó por un reenvío del agente (`ssh -A`) o con un bind sospechoso.
+        public var forwarded = false
     }
 
     /// Estado de una conexión al agente.
     struct Connection {
         var peerPID: pid_t = 0
         var peerAuditToken: Data?
+        var peerExecutable: String?
         var bound = false
         /// Alguna vez llegó un `session-bind` con `is_forwarding`, o uno que no fue el primer
         /// mensaje: nunca vuelve a `false`.
@@ -218,7 +224,9 @@ public final class SSHAgentServer: @unchecked Sendable {
     }
 
     private func serve(_ client: Int32) {
-        var connection = Connection(peerPID: Self.peerPID(client), peerAuditToken: Self.peerAuditToken(client))
+        let pid = Self.peerPID(client)
+        var connection = Connection(peerPID: pid, peerAuditToken: Self.peerAuditToken(client),
+                                    peerExecutable: Self.executablePath(pid))
         while let message = Self.readMessage(client) {
             let reply = handle(message, connection: &connection)
             guard Self.writeMessage(client, reply) else { return }
@@ -253,7 +261,8 @@ public final class SSHAgentServer: @unchecked Sendable {
             // Con la misma llave guardada dos veces, basta que una pida confirmación.
             if matches.contains(where: \.confirm) {
                 let request = SignRequest(key: stored, peerPID: connection.peerPID, peerAuditToken: connection.peerAuditToken,
-                                          boundForAuthentication: connection.bound && !connection.forwarded)
+                                          boundForAuthentication: connection.bound && !connection.forwarded,
+                                          peerExecutable: connection.peerExecutable, forwarded: connection.forwarded)
                 guard waitForConfirmation(request), isRunning else {
                     return Data([Message.failure])
                 }
@@ -349,6 +358,14 @@ public final class SSHAgentServer: @unchecked Sendable {
         guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
               length == socklen_t(MemoryLayout<audit_token_t>.size) else { return nil }
         return withUnsafeBytes(of: token) { Data($0) }
+    }
+
+    /// Ruta del ejecutable de `pid` (`proc_pidpath`).
+    public static func executablePath(_ pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        return length > 0 ? String(cString: buffer) : nil
     }
 
     /// `LOCAL_PEERPID`: el pid del proceso conectado, para mostrarlo al confirmar.

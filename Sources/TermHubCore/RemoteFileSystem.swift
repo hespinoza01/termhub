@@ -28,6 +28,8 @@ public struct RemoteFileSystem: FileSystem {
         static let tooLarge: Int32 = 104
         static let isDirectory: Int32 = 105
         static let incomplete: Int32 = 106
+        static let exists: Int32 = 107
+        static let notEmpty: Int32 = 108
     }
 
     /// Lo que el rc del shell remoto imprima (motd, `echo` en `.bashrc`) va antes de esta
@@ -79,6 +81,35 @@ public struct RemoteFileSystem: FileSystem {
         try data.write(to: target, options: .atomic)
         try Self.quarantine(target)
         return target
+    }
+
+    public func exists(_ path: String) async throws -> Bool {
+        do {
+            _ = try await run(Self.existsScript(path), path: path)
+            return true
+        } catch FileSystemError.notFound {
+            return false
+        }
+    }
+
+    public func makeDirectory(_ path: String) async throws {
+        _ = try await run(Self.makeDirectoryScript(path), path: path)
+    }
+
+    public func rename(_ path: String, to destination: String) async throws {
+        guard Self.isCommandSafe(destination) else {
+            throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la usa por seguridad.")
+        }
+        do {
+            _ = try await run(Self.renameScript(path, to: destination), path: path)
+        } catch FileSystemError.alreadyExists {
+            throw FileSystemError.alreadyExists(destination)
+        }
+    }
+
+    public func delete(_ path: String, recursive: Bool) async throws {
+        guard !Self.isProtectedFromDeletion(path) else { throw FileSystemError.failed("TermHub no borra /.") }
+        _ = try await run(Self.deleteScript(path, recursive: recursive), path: path)
     }
 
     /// Marca la copia como descargada (`com.apple.quarantine`): Gatekeeper y las apps
@@ -159,6 +190,42 @@ public struct RemoteFileSystem: FileSystem {
             """
     }
 
+    /// `-L` además de `-e`: un enlace roto también "existe" (no se puede crear encima).
+    static func existsScript(_ path: String) -> String {
+        let p = quoted(path)
+        return "[ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)"
+    }
+
+    static func makeDirectoryScript(_ path: String) -> String {
+        let p = quoted(path)
+        return """
+            { [ -e \(p) ] || [ -L \(p) ]; } && exit \(Exit.exists)
+            mkdir -- \(p)
+            """
+    }
+
+    /// Sin pisar: si el destino aparece, falla en vez de reemplazarlo.
+    static func renameScript(_ path: String, to destination: String) -> String {
+        let (p, d) = (quoted(path), quoted(destination))
+        return """
+            [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
+            { [ -e \(d) ] || [ -L \(d) ]; } && exit \(Exit.exists)
+            mv -- \(p) \(d)
+            """
+    }
+
+    /// Un enlace se borra a sí mismo, nunca lo que apunta. Una carpeta sin `recursive`
+    /// solo si está vacía.
+    static func deleteScript(_ path: String, recursive: Bool) -> String {
+        let p = quoted(path)
+        let directory = recursive ? "rm -rf -- \(p)"
+            : "{ [ -z \"$(ls -A -- \(p) 2>/dev/null)\" ] || exit \(Exit.notEmpty); }; rmdir -- \(p)"
+        return """
+            [ -e \(p) ] || [ -L \(p) ] || exit \(Exit.notFound)
+            if [ -d \(p) ] && [ ! -L \(p) ]; then \(directory); else rm -f -- \(p); fi
+            """
+    }
+
     /// Un salto de línea (o NUL, ESC…) en una ruta no debe llegar a un comando: los
     /// nombres vienen del servidor y del OSC 7 remoto, así que no son de fiar.
     static func isCommandSafe(_ text: String) -> Bool {
@@ -181,29 +248,41 @@ public struct RemoteFileSystem: FileSystem {
     /// Ejecuta `script` con `/bin/sh` en el servidor (cualquiera sea el shell de login)
     /// y devuelve stdout. Se corta a los 60 s.
     private func run(_ script: String, path: String? = nil, input: Data = Data()) async throws -> Data {
-        guard FileManager.default.fileExists(atPath: controlPath) else { throw FileSystemError.unavailable }
-        // Los scripts son de varias líneas a propósito; lo que no puede traer controles es la ruta.
-        guard path.map(Self.isCommandSafe) ?? true, Self.isCommandSafe(alias), Self.isCommandSafe(controlPath) else {
-            throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la abre por seguridad.")
-        }
-        let arguments = ["-o", "ControlMaster=no", "-o", "ControlPath=\(controlPath)", "-o", "BatchMode=yes",
-                         "-T", "--", alias, Self.remoteCommand(script)]
+        let arguments = try sshArguments(script, paths: path.map { [$0] } ?? [])
         let result = try await Self.execute("/usr/bin/ssh", arguments: arguments, input: input)
         let stderr = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        switch result.status {
-        case 0:
-            guard let marker = result.stdout.range(of: Self.outputMarker) else {
-                throw FileSystemError.failed("El servidor no devolvió una respuesta válida.")
-            }
-            return result.stdout[marker.upperBound...]
-        case Exit.notFound: throw FileSystemError.notFound(path ?? "")
-        case Exit.notADirectory: throw FileSystemError.notADirectory(path ?? "")
-        case Exit.isDirectory: throw FileSystemError.failed("\(path ?? "") es una carpeta.")
-        case Exit.tooLarge: throw FileSystemError.tooLarge(Int64(stderr) ?? 0)
-        case Exit.incomplete: throw FileSystemError.failed("El archivo no llegó completo al servidor; el original quedó intacto.")
+        guard result.status == 0 else { throw Self.error(status: result.status, stderr: stderr, path: path) }
+        guard let marker = result.stdout.range(of: Self.outputMarker) else {
+            throw FileSystemError.failed("El servidor no devolvió una respuesta válida.")
+        }
+        return result.stdout[marker.upperBound...]
+    }
+
+    /// argv de `ssh` para correr `script` por el ControlMaster. Falla si no hay conexión o
+    /// si alguna ruta trae caracteres de control.
+    func sshArguments(_ script: String, paths: [String]) throws -> [String] {
+        guard FileManager.default.fileExists(atPath: controlPath) else { throw FileSystemError.unavailable }
+        // Los scripts son de varias líneas a propósito; lo que no puede traer controles es la ruta.
+        guard paths.allSatisfy(Self.isCommandSafe), Self.isCommandSafe(alias), Self.isCommandSafe(controlPath) else {
+            throw FileSystemError.failed("La ruta tiene caracteres de control; TermHub no la abre por seguridad.")
+        }
+        return ["-o", "ControlMaster=no", "-o", "ControlPath=\(controlPath)", "-o", "BatchMode=yes",
+                "-T", "--", alias, Self.remoteCommand(script)]
+    }
+
+    /// Error de un script según su código de salida.
+    static func error(status: Int32, stderr: String, path: String?) -> FileSystemError {
+        switch status {
+        case Exit.notFound: return .notFound(path ?? "")
+        case Exit.notADirectory: return .notADirectory(path ?? "")
+        case Exit.isDirectory: return .failed("\(path ?? "") es una carpeta.")
+        case Exit.tooLarge: return .tooLarge(Int64(stderr) ?? 0)
+        case Exit.incomplete: return .failed("El archivo no llegó completo al servidor; el original quedó intacto.")
+        case Exit.exists: return .alreadyExists(path ?? "")
+        case Exit.notEmpty: return .failed("\(path ?? "") no está vacía.")
         // 255: ssh no pudo usar el socket (la sesión se cerró).
-        case 255: throw FileSystemError.unavailable
-        default: throw FileSystemError.failed(stderr.isEmpty ? "El servidor respondió con código \(result.status)." : stderr)
+        case 255: return .unavailable
+        default: return .failed(stderr.isEmpty ? "El servidor respondió con código \(status)." : stderr)
         }
     }
 

@@ -1,17 +1,27 @@
 import SwiftUI
 import TermHubCore
+import UniformTypeIdentifiers
 
 /// Panel lateral de archivos de la pestaña: sigue el cwd de su terminal.
 struct FileExplorerView: View {
     @ObservedObject var model: FileExplorerModel
     /// Las pestañas ocultas siguen montadas: solo la visible lista archivos.
     let isActive: Bool
+    @State private var dropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider().overlay(Color.black.opacity(0.4))
             content
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Theme.accent, lineWidth: dropTargeted ? 2 : 0))
+                // Archivos de Finder: se suben a la carpeta a la vista.
+                .onDrop(of: [.fileURL], isTargeted: model.canTransfer ? $dropTargeted : .constant(false)) {
+                    upload($0, to: nil)
+                }
+            if let sftp = model.sftp, let endpoint = model.endpoint {
+                TransferStrip(sftp: sftp, endpoint: endpoint) { model.showAllTransfers?() }
+            }
             if let notice = model.notice {
                 Text(notice)
                     .font(.system(size: 11))
@@ -45,6 +55,10 @@ struct FileExplorerView: View {
                 iconButton(model.showHidden ? "eye" : "eye.slash",
                            help: model.showHidden ? "Ocultar archivos ocultos" : "Mostrar archivos ocultos") {
                     model.showHidden.toggle()
+                }
+                if model.canTransfer {
+                    iconButton("square.and.arrow.up", help: "Subir archivos o carpetas de este Mac aquí",
+                               disabled: model.directory == nil) { model.chooseAndUpload() }
                 }
                 iconButton("arrow.clockwise", help: "Recargar") { model.refresh() }
                 iconButton("location", help: "Seguir a la terminal", tint: model.followsTerminal ? Theme.accent : nil) {
@@ -117,6 +131,11 @@ struct FileExplorerView: View {
                         .simultaneousGesture(TapGesture().onEnded { model.selection = entry.id })
                         .onDrag { model.itemProvider(for: entry) }
                         .contextMenu { menu(for: entry) }
+                        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+                            // Sobre una carpeta: se sube adentro.
+                            guard entry.kind == .directory else { return upload(providers, to: nil) }
+                            return upload(providers, to: entry.path)
+                        }
                 }
             }
             .padding(.horizontal, 6)
@@ -135,6 +154,12 @@ struct FileExplorerView: View {
         } else {
             Button("Abrir en el editor") { model.activate(entry) }
         }
+        if model.canTransfer {
+            Button("Descargar") { model.download(entry) }
+            Button("Descargar a…") { model.chooseFolderAndDownload(entry) }
+            if entry.kind == .directory { Button("Subir aquí…") { model.chooseAndUpload(to: entry.path) } }
+            Divider()
+        }
         Button(model.isRemote ? "Abrir copia con la app por defecto" : "Abrir con la app por defecto") {
             model.openWithDefaultApp(entry)
         }
@@ -147,6 +172,25 @@ struct FileExplorerView: View {
         }
         Button("Copiar ruta absoluta") { model.copy(entry.path, notice: "Ruta absoluta copiada.") }
         Button("Insertar ruta en la terminal") { model.insertIntoTerminal(entry) }
+    }
+
+    private func upload(_ providers: [NSItemProvider], to directory: String?) -> Bool {
+        // La carpeta se fija al soltar: si la terminal cambia de cwd mientras se leen los
+        // archivos, no deben ir a otra parte.
+        guard model.canTransfer, let directory = directory ?? model.directory else { return false }
+        let files = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !files.isEmpty else { return false }
+        Task {
+            var urls: [URL] = []
+            for provider in files {
+                if let data = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) as? Data,
+                   let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
+                    urls.append(url)
+                }
+            }
+            await MainActor.run { model.upload(urls, to: directory) }
+        }
+        return true
     }
 
     private func placeholder(_ text: String, symbol: String) -> some View {
@@ -194,6 +238,33 @@ private struct FileRow: View {
         case .directory: entry.isSymlink ? "folder.badge.gearshape" : "folder.fill"
         case .file: entry.isSymlink ? "doc.badge.arrow.up" : "doc"
         case .other: entry.isSymlink ? "link" : "questionmark.square.dashed"
+        }
+    }
+}
+
+/// Transferencias de esta pestaña, al pie del panel (la cola es la de la sección SFTP).
+private struct TransferStrip: View {
+    @ObservedObject var sftp: SFTPService
+    let endpoint: TransferEndpoint
+    let showAll: () -> Void
+
+    var body: some View {
+        let jobs = sftp.jobs.filter { $0.from == endpoint || $0.to == endpoint }
+        if !jobs.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Transferencias").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondaryText)
+                    Spacer()
+                    if jobs.contains(where: \.state.isFinished) {
+                        Button("Limpiar") { sftp.clearFinished() }.buttonStyle(.borderless)
+                    }
+                    Button("Ver todo") { showAll() }.buttonStyle(.borderless).help("Abrir la sección SFTP")
+                }
+                .font(.system(size: 11))
+                ForEach(jobs.suffix(3)) { job in TransferRow(job: job) { sftp.cancel(job.id) } }
+            }
+            .padding(8)
+            .background(Theme.card)
         }
     }
 }
