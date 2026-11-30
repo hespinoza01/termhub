@@ -51,10 +51,11 @@ final class TerminalSession: Identifiable {
 private extension TerminalConfiguration {
     /// Ghostty trae atajos de pestañas propios que se comen la tecla antes que el
     /// menú de TermHub cuando la terminal tiene foco. Se desactivan para que
-    /// lleguen al menú (Cmd+T, Cmd+W, Cmd+1…9, Cmd+Shift+[ ], Ctrl+Tab).
+    /// lleguen al menú (Cmd+T, Cmd+W, Cmd+1…9, Cmd+Shift+[ ], Ctrl+Tab). Cmd+Q es el
+    /// `quit` de Ghostty, que aquí no hace nada: debe llegar a Salir de la app.
     func unbindingAppShortcuts() -> TerminalConfiguration {
         var keys = ["super+t", "super+w", "super+b", "super+alt+w", "super+shift+[", "super+shift+]",
-                    "ctrl+tab", "ctrl+shift+tab"]
+                    "ctrl+tab", "ctrl+shift+tab", "super+q"]
         keys += (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
         return keys.reduce(self) { $0.custom("keybind", "\($1)=unbind") }
     }
