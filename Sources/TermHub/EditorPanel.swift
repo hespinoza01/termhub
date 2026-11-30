@@ -20,6 +20,9 @@ final class EditorModel: ObservableObject {
     /// Archivo que no se pudo abrir aquí; se ofrece abrirlo con otra app.
     @Published private(set) var unopenable: FileEntry?
 
+    /// Diff de git a la vista (en lugar de un documento).
+    @Published private(set) var diff: DiffContent?
+
     /// Abre `entry` con la app por defecto (lo conecta el explorador).
     var openExternally: ((FileEntry) -> Void)?
     /// Cambia con cada apertura o cierre: una carga o un guardado que terminan tarde no
@@ -30,7 +33,7 @@ final class EditorModel: ObservableObject {
         self.fileSystem = fileSystem
     }
 
-    var isOpen: Bool { document != nil || unopenable != nil || message != nil || isBusy }
+    var isOpen: Bool { document != nil || unopenable != nil || message != nil || isBusy || diff != nil }
     var isDirty: Bool { document.map { $0.text != text || $0.isDirty } ?? false }
 
     func open(_ entry: FileEntry) {
@@ -40,6 +43,7 @@ final class EditorModel: ObservableObject {
         let request = generation
         isBusy = true
         message = nil
+        diff = nil
         Task {
             defer { if request == generation { isBusy = false } }
             do {
@@ -113,10 +117,42 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Muestra los cambios de un archivo; `load` calcula el diff (git + lectura del archivo).
+    func openDiff(path: String, subtitle: String, canOpenFile: Bool, load: @escaping () async throws -> DiffResult) {
+        guard confirmDiscard(action: "ver los cambios") else { return }
+        generation += 1
+        let request = generation
+        document = nil
+        unopenable = nil
+        text = ""
+        message = nil
+        isBusy = true
+        diff = DiffContent(path: path, subtitle: subtitle, canOpenFile: canOpenFile, result: nil)
+        Task {
+            defer { if request == generation { isBusy = false } }
+            do {
+                let result = try await load()
+                guard request == generation else { return }
+                diff = DiffContent(path: path, subtitle: subtitle, canOpenFile: canOpenFile, result: result)
+            } catch {
+                guard request == generation else { return }
+                diff = nil
+                message = (error as? FileSystemError)?.message ?? GitPanelModel.describe(error)
+            }
+        }
+    }
+
+    /// Del diff al archivo editable.
+    func openDiffFile() {
+        guard let diff else { return }
+        open(FileEntry(name: diff.name, path: diff.path, kind: .file))
+    }
+
     func close() {
         guard confirmDiscard(action: "cerrar \(document?.name ?? "el archivo")") else { return }
         generation += 1
         isBusy = false
+        diff = nil
         document = nil
         unopenable = nil
         text = ""
@@ -149,7 +185,13 @@ struct EditorPanel: View {
         VStack(spacing: 0) {
             header
             Divider().overlay(Color.black.opacity(0.4))
-            if let message = model.message, model.document == nil {
+            if let diff = model.diff {
+                if let result = diff.result {
+                    DiffView(result: result)
+                } else {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else if let message = model.message, model.document == nil {
                 unavailable(message)
             } else if model.document != nil {
                 SourceEditor($model.text, language: model.language, configuration: Self.configuration,
@@ -171,17 +213,28 @@ struct EditorPanel: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            Image(systemName: "doc.text").font(.system(size: 11)).foregroundStyle(Theme.secondaryText)
-            Text(model.document?.name ?? model.unopenable?.name ?? "")
+            Image(systemName: model.diff == nil ? "doc.text" : "plusminus").font(.system(size: 11))
+                .foregroundStyle(Theme.secondaryText)
+            Text(model.diff?.name ?? model.document?.name ?? model.unopenable?.name ?? "")
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(model.document?.path ?? "")
+                .help(model.diff?.path ?? model.document?.path ?? "")
+            if let diff = model.diff {
+                Text(diff.subtitle).font(.system(size: 11)).foregroundStyle(Theme.secondaryText).lineLimit(1)
+            }
             if model.isDirty {
                 Circle().fill(Theme.accent).frame(width: 6, height: 6).help("Cambios sin guardar")
             }
             Spacer()
             if model.isBusy { ProgressView().controlSize(.mini) }
+            if let diff = model.diff, diff.canOpenFile {
+                Button("Abrir archivo") { model.openDiffFile() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                    .help("Editar el archivo")
+            }
             if model.document != nil {
                 Button("Guardar") { model.save() }
                     .buttonStyle(.plain)

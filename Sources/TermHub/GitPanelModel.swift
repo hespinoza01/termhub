@@ -31,6 +31,15 @@ final class GitPanelModel: ObservableObject {
     var showChanges: ((GitFileChange, _ staged: Bool) -> Void)?
     /// Abre el archivo del árbol de trabajo en el editor.
     var openFile: ((String) -> Void)?
+    /// Lee un archivo del árbol de trabajo (con el `FileSystem` de la pestaña).
+    var readFile: (@Sendable (String) async throws -> Data)?
+
+    struct DiffRequest {
+        let path: String
+        let subtitle: String
+        let canOpenFile: Bool
+        let load: @Sendable () async throws -> DiffResult
+    }
 
     let runner: (any GitRunner)?
     private var directory: String?
@@ -214,6 +223,47 @@ final class GitPanelModel: ObservableObject {
 
     func absolutePath(of file: GitFileChange) -> String? {
         repository.map { FilePaths.join($0.root, file.path) }
+    }
+
+    // MARK: Diff
+
+    /// Qué comparar según la sección: preparados = HEAD → índice; cambios = índice → archivo;
+    /// sin rastrear = nada → archivo; conflicto = HEAD → archivo (con sus marcas).
+    func diffRequest(for file: GitFileChange, staged: Bool) -> DiffRequest? {
+        guard let repository, let readFile else { return nil }
+        let absolute = FilePaths.join(repository.root, file.path)
+        let path = file.path
+        let original = file.originalPath ?? file.path
+        @Sendable func worktree() async throws -> Data { try await readFile(absolute) }
+        @Sendable func diff(_ old: () async throws -> Data?, _ new: () async throws -> Data?) async throws -> DiffResult {
+            do {
+                let before = try await old() ?? Data()
+                let after = try await new() ?? Data()
+                return LineDiff.unified(old: before, new: after)
+            } catch FileSystemError.tooLarge {
+                return .tooLarge
+            }
+        }
+        if staged {
+            return DiffRequest(path: absolute, subtitle: "Cambios preparados", canOpenFile: file.index != "D") {
+                try await diff({ try await repository.contents(of: original, at: .head) },
+                               { try await repository.contents(of: path, at: .index) })
+            }
+        }
+        if file.isUntracked {
+            return DiffRequest(path: absolute, subtitle: "Sin rastrear", canOpenFile: true) {
+                try await diff({ nil }, worktree)
+            }
+        }
+        if file.isConflicted {
+            return DiffRequest(path: absolute, subtitle: "Conflicto", canOpenFile: true) {
+                try await diff({ try await repository.contents(of: path, at: .head) }, worktree)
+            }
+        }
+        let deleted = file.worktree == "D"
+        return DiffRequest(path: absolute, subtitle: "Cambios", canOpenFile: !deleted) {
+            try await diff({ try await repository.contents(of: path, at: .index) }, { deleted ? nil : try await worktree() })
+        }
     }
 
     // MARK: Privado

@@ -54,6 +54,14 @@ final class FileExplorerModel: ObservableObject {
         git.openFile = { [weak self] path in
             self?.editor.open(FileEntry(name: FilePaths.components(path).last ?? path, path: path, kind: .file))
         }
+        if let fileSystem {
+            git.readFile = { path in try await fileSystem.read(path, limit: TextDocument.sizeLimit) }
+        }
+        git.showChanges = { [weak self] file, staged in
+            guard let self, let request = git.diffRequest(for: file, staged: staged) else { return }
+            editor.openDiff(path: request.path, subtitle: request.subtitle, canOpenFile: request.canOpenFile,
+                            load: request.load)
+        }
         gitSubscription = $directory
             .removeDuplicates()
             .sink { [weak git] path in
