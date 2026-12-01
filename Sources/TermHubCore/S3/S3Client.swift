@@ -28,7 +28,9 @@ public final class S3Client: Sendable {
               endpoint.query == nil, ["", "/"].contains(endpoint.path(percentEncoded: true)) else {
             throw FileSystemError.failed("Endpoint de S3 no válido: usa solo https://host[:puerto].")
         }
-        self.host = endpoint.port.map { "\(host.lowercased()):\($0)" } ?? host.lowercased()
+        // El puerto por defecto no va en el `Host` que manda CFNetwork: tampoco en la firma.
+        let port = endpoint.port.flatMap { $0 == 443 ? nil : $0 }
+        self.host = port.map { "\(host.lowercased()):\($0)" } ?? host.lowercased()
         self.pathStyle = pathStyle
         self.signer = S3Signer(key: key, region: region.isEmpty ? "us-east-1" : region)
         self.session = session
@@ -87,13 +89,13 @@ public final class S3Client: Sendable {
 
     /// Objeto completo en memoria (para el editor; quien llama acota el tamaño antes).
     public func getData(bucket: String, key: String) async throws -> Data {
-        try await send("GET", bucket: bucket, key: key).0
+        try await send("GET", bucket: bucket, key: key, headers: Self.identity).0
     }
 
     /// Descarga por trozos: `chunk` recibe los datos en orden; `progress`, los bytes de cada uno.
     public func download(bucket: String, key: String, progress: @Sendable (Int64) -> Void = { _ in },
                          chunk: (Data) async throws -> Void) async throws {
-        let request = urlRequest("GET", bucket: bucket, key: key, query: [], headers: [:], body: nil)
+        let request = urlRequest("GET", bucket: bucket, key: key, query: [], headers: Self.identity, body: nil)
         let path = Self.displayPath(bucket, key)
         let (bytes, response) = try await perform { try await self.session.bytes(for: request) }
         guard let http = response as? HTTPURLResponse else { throw FileSystemError.failed("Respuesta de S3 no válida.") }
@@ -234,6 +236,10 @@ public final class S3Client: Sendable {
     }
 
     // MARK: - Peticiones
+
+    /// Los bytes tal cual están guardados: sin esto URLSession descomprime los objetos con
+    /// `Content-Encoding: gzip` y cambian el contenido y el tamaño.
+    static let identity = ["Accept-Encoding": "identity"]
 
     /// Host y ruta. Virtual-host (`bucket.host/clave`) salvo con `pathStyle` o si el nombre
     /// no sirve como subdominio (con puntos rompería el certificado).

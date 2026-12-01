@@ -80,14 +80,19 @@ public enum S3Transfer {
         let counter = ByteCounter(progress)
         if info.st_mode & S_IFMT != S_IFDIR {
             guard info.st_mode & S_IFMT == S_IFREG else { throw FileSystemError.failed("\(url.path) no es un archivo normal.") }
+            let clearFolder = try await replacesFolder(s3.client, bucket: bucket, key: key, replace: replace)
             try await uploadFile(url, client: s3.client, bucket: bucket, key: key, counter: counter)
-            if replace { try await removeFolder(s3.client, bucket: bucket, key: key) }
+            if clearFolder { try await removeFolder(s3.client, bucket: bucket, key: key) }
             return
         }
         // Archivos normales (los enlaces no se siguen) y carpetas vacías como marcadores.
         var entries: [(relative: String, url: URL?)] = []
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
-        let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys)
+        let unreadable = UnreadablePaths()
+        let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys) { item, _ in
+            unreadable.add(item.path)
+            return true
+        }
         let base = url.standardizedFileURL.path
         while let item = enumerator?.nextObject() as? URL {
             let values = try? item.resourceValues(forKeys: Set(keys))
@@ -99,6 +104,10 @@ public enum S3Transfer {
                       (try? FileManager.default.contentsOfDirectory(atPath: item.path).isEmpty) == true {
                 entries.append((relative + "/", nil))
             }
+        }
+        // Algo que no se pudo leer no se sube; con reemplazo además se borraría del bucket.
+        if let first = unreadable.first {
+            throw FileSystemError.failed("No se pudo leer \(first); no se subió nada.")
         }
         if entries.isEmpty { entries.append(("", nil)) }  // carpeta vacía: solo su marcador
         try await putTree(s3.client, bucket: bucket, key: key, replace: replace, relatives: entries.map(\.relative)) { index, objectKey in
@@ -172,6 +181,7 @@ public enum S3Transfer {
         guard let size else { throw FileSystemError.failed("No se conoce el tamaño de \(path).") }
         if !replace, try await s3.exists(target) { throw FileSystemError.alreadyExists(FilePaths.normalized(target)) }
         let counter = ByteCounter(progress)
+        let clearFolder = try await replacesFolder(s3.client, bucket: bucket, key: key, replace: replace)
         try await bytePipe { sink in
             try await FileTransfer.stream(remote, script: FileTransfer.sendFileScript(path), paths: [path], sink: sink,
                                           direction: .download, progress: { _ in })
@@ -179,7 +189,7 @@ public enum S3Transfer {
             let source = HandleSource(input, expected: size, counter: counter)
             try await s3.client.upload(bucket: bucket, key: key, read: source.read)
         }
-        if replace { try await removeFolder(s3.client, bucket: bucket, key: key) }
+        if clearFolder { try await removeFolder(s3.client, bucket: bucket, key: key) }
     }
 
     static func s3FileToServer(_ s3: S3FileSystem, path: String, remote: RemoteFileSystem, target rawTarget: String,
@@ -226,6 +236,10 @@ public enum S3Transfer {
         let (targetBucket, targetKey) = try objectLocation(target)
         if bucket == targetBucket, source.cacheName == destination.cacheName {
             try S3FileSystem.checkCopy(path, to: target)
+            // Reemplazar una carpeta que contiene al origen lo borraría al limpiar lo sobrante.
+            if replace, key.hasPrefix(targetKey + "/") {
+                throw FileSystemError.failed("No se puede reemplazar una carpeta con algo que está dentro de ella.")
+            }
         }
         if !replace, try await destination.exists(target) { throw FileSystemError.alreadyExists(FilePaths.normalized(target)) }
         let counter = ByteCounter(progress)
@@ -248,8 +262,10 @@ public enum S3Transfer {
             guard let head = try await source.client.head(bucket: bucket, key: key) else {
                 throw FileSystemError.notFound(FilePaths.normalized(path))
             }
+            let clearFolder = try await replacesFolder(destination.client, bucket: targetBucket, key: targetKey,
+                                                       replace: replace)
             try await copyObject(head, targetKey)
-            if replace { try await removeFolder(destination.client, bucket: targetBucket, key: targetKey) }
+            if clearFolder { try await removeFolder(destination.client, bucket: targetBucket, key: targetKey) }
             return
         }
         let prefix = key + "/"
@@ -292,7 +308,15 @@ public enum S3Transfer {
         try await client.deleteObjects(bucket: bucket, keys: stale)
     }
 
-    /// Tras reemplazar con un archivo: lo que hubiera como carpeta con ese nombre se borra.
+    /// Un archivo reemplaza una carpeta solo si lo que el usuario vio y confirmó era la
+    /// carpeta: si ya hay un objeto con ese nombre, se reemplaza el objeto y la carpeta
+    /// homónima (S3 permite ambos) no se toca.
+    static func replacesFolder(_ client: S3Client, bucket: String, key: String, replace: Bool) async throws -> Bool {
+        guard replace else { return false }
+        return try await client.head(bucket: bucket, key: key) == nil
+    }
+
+    /// Tras reemplazar una carpeta con un archivo: lo que había bajo `key/` se borra.
     static func removeFolder(_ client: S3Client, bucket: String, key: String) async throws {
         let keys = try await client.listAll(bucket: bucket, prefix: key + "/", delimiter: nil).objects.map(\.key)
         try await client.deleteObjects(bucket: bucket, keys: keys)
@@ -415,4 +439,12 @@ final class ByteCounter: @unchecked Sendable {
     func set(_ bytes: Int64) { lock.withLock { total = bytes } }
 
     var value: Int64 { lock.withLock { total } }
+}
+
+/// Rutas que el enumerador local no pudo leer.
+final class UnreadablePaths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String] = []
+    func add(_ path: String) { lock.withLock { paths.append(path) } }
+    var first: String? { lock.withLock { paths.first } }
 }

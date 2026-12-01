@@ -49,6 +49,9 @@ final class S3Service: ObservableObject {
             return "Escribe el Secret Access Key."
         }
         if let message = catalog.saveS3Account(account) { return message }
+        // La fila ya cambió: la lista y el cliente en caché se renuevan pase lo que pase.
+        fileSystems[account.id] = nil
+        accounts = catalog.s3Accounts()
         if !secret.isEmpty {
             do {
                 try credentials.save(secret, for: account.id)
@@ -56,8 +59,6 @@ final class S3Service: ObservableObject {
                 return "La cuenta se guardó, pero no el secret en el Keychain: \(error.localizedDescription)"
             }
         }
-        fileSystems[account.id] = nil
-        accounts = catalog.s3Accounts()
         return nil
     }
 

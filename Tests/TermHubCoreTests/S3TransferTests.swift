@@ -182,6 +182,56 @@ import Testing
     }
 }
 
+@Suite struct S3ReplaceSafetyTests {
+    @Test func replaceNeverDeletesMoreThanConfirmed() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("th-s3r-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fake = FakeS3(buckets: ["datos"])
+        let s3 = S3FileSystem(client: try fake.client(), bucket: nil, cacheDirectory: dir, cacheName: "c")
+        let file = dir.appendingPathComponent("report")
+        try Data("nuevo".utf8).write(to: file)
+
+        // Objeto y carpeta homónimos: reemplazar el archivo no toca la carpeta.
+        fake.put("datos", "report", Data("viejo".utf8))
+        fake.put("datos", "report/2024/a.txt", Data("a".utf8))
+        try await S3Transfer.transfer(from: .local, path: file.path, isDirectory: false, size: nil, to: .s3(s3),
+                                      path: "/datos/report", replace: true) { _ in }
+        #expect(fake.keys("datos") == ["report", "report/2024/a.txt"])
+        #expect(fake.object("datos", "report") == Data("nuevo".utf8))
+
+        // Solo había carpeta (lo que el usuario vio): el archivo la reemplaza.
+        fake.put("datos", "solo/x.txt", Data())
+        try await S3Transfer.transfer(from: .local, path: file.path, isDirectory: false, size: nil, to: .s3(s3),
+                                      path: "/datos/solo", replace: true) { _ in }
+        #expect(fake.keys("datos").filter { $0.hasPrefix("solo") } == ["solo"])
+
+        // Reemplazar una carpeta con algo que está dentro de ella: rechazado sin borrar nada.
+        fake.put("datos", "fotos/fotos/1.jpg", Data())
+        fake.put("datos", "fotos/otra.jpg", Data())
+        await #expect(throws: FileSystemError.self) {
+            try await S3Transfer.transfer(from: .s3(s3), path: "/datos/fotos/fotos", isDirectory: true, size: nil,
+                                          to: .s3(s3), path: "/datos/fotos", replace: true) { _ in }
+        }
+        #expect(fake.object("datos", "fotos/otra.jpg") != nil && fake.object("datos", "fotos/fotos/1.jpg") != nil)
+
+        // Una subcarpeta local ilegible aborta: con reemplazo no borra lo que no pudo leer.
+        let folder = dir.appendingPathComponent("proyecto")
+        let secret = folder.appendingPathComponent("privado")
+        try FileManager.default.createDirectory(at: secret, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: secret.appendingPathComponent("x"))
+        try Data("a".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: secret.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: secret.path) }
+        fake.put("datos", "proyecto/privado/x", Data("x".utf8))
+        await #expect(throws: FileSystemError.self) {
+            try await S3Transfer.transfer(from: .local, path: folder.path, isDirectory: true, size: nil, to: .s3(s3),
+                                          path: "/datos/proyecto", replace: true) { _ in }
+        }
+        #expect(fake.object("datos", "proyecto/privado/x") != nil)
+    }
+}
+
 @Suite(.serialized) struct S3ServerTransferTests {
     @Test func serverToS3AndBack() async throws {
         let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("th-s3s-\(UUID().uuidString.prefix(8))")
