@@ -82,6 +82,21 @@ CREATE TABLE port_forward (
 );
 CREATE INDEX port_forward_host ON port_forward(host_alias) WHERE deleted_at IS NULL;
 
+-- v5: cuentas S3 / R2 / Spaces. El secret no está aquí: Keychain "TermHub S3", cuenta = id.
+CREATE TABLE s3_account (
+    id            TEXT PRIMARY KEY NOT NULL,
+    name          TEXT NOT NULL,
+    provider      TEXT NOT NULL CHECK (provider IN ('aws', 'r2', 'spaces', 'custom')),
+    endpoint      TEXT NOT NULL,                -- https://host[:puerto], sin ruta
+    region        TEXT NOT NULL,                -- 'auto' en R2
+    access_key_id TEXT NOT NULL,                -- identificador de la llave (no secreto)
+    bucket        TEXT,                         -- bucket fijo; NULL = listar buckets
+    path_style    INTEGER NOT NULL DEFAULT 0 CHECK (path_style IN (0, 1)),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    deleted_at    TEXT
+);
+
 -- Clave/valor interno (p. ej. `legacy_import` = fecha de la migración desde library.json).
 CREATE TABLE app_meta (
     key   TEXT PRIMARY KEY NOT NULL,
@@ -100,6 +115,7 @@ Las migraciones las aplica GRDB y quedan registradas en su tabla `grdb_migration
 | `v2` | `host.identity_file`, `host.identities_only` y `host.password_auth` (solo `ADD COLUMN` con default). |
 | `v3` | `host.use_termhub_agent` (solo `ADD COLUMN` con default). |
 | `v4` | Tabla `port_forward` (túneles). Solo agrega una tabla; un build anterior la ignora. |
+| `v5` | Tabla `s3_account` (cuentas S3 / R2 / Spaces). Solo agrega una tabla; un build anterior la ignora. |
 
 Otro cliente puede leer esa tabla para saber la versión del esquema; no debe modificarla.
 
@@ -129,3 +145,9 @@ columnas agregadas tienen default, pero al exportar `termhub.conf` omite lo que 
 - Al cambiar el alias de un host, mover también sus túneles (`port_forward.host_alias`)
   en la misma transacción. Borrar un host no borra sus túneles: quedan como "host no
   encontrado" hasta que se reasignen o se borren.
+- `s3_account`: validar como `S3Account.validate()`. `endpoint` solo `https://host[:puerto]`
+  (sin usuario, ruta ni query); `region` en minúsculas, números y `-`; `access_key_id` con
+  letras, números y `-_.`; `bucket` de 3 a 63 caracteres (letras, números y `-_.`, sin empezar
+  con `-` ni `.`); `name` sin caracteres de control y de 64 caracteres como máximo.
+- El secret de una cuenta S3 nunca va a esta BD: vive en el Keychain (servicio `TermHub S3`,
+  cuenta = `id`). Al borrar la cuenta (borrado lógico) se borra también ese ítem.
