@@ -265,7 +265,7 @@ private struct ConnectionStatus: View {
 /// siguiente el extremo (`host:<alias>`) y luego las rutas, una por línea.
 private let dragPrefix = "termhub-sftp:"
 
-private struct FilePane: View {
+struct FilePane: View {
     @ObservedObject var model: DirectoryPaneModel
     let side: PaneSide
     let endpoint: TransferEndpoint?
@@ -508,7 +508,7 @@ private struct PaneRow: View {
 
 // MARK: - Cola
 
-private struct TransferQueueView: View {
+struct TransferQueueView: View {
     @ObservedObject var sftp: SFTPService
     @Binding var expanded: Bool
 
