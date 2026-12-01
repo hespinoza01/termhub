@@ -1,11 +1,12 @@
 import Foundation
 
-/// Un lado de una transferencia: este Mac, la conexión propia de un host (sección SFTP)
-/// o la conexión de una pestaña abierta (panel de archivos).
+/// Un lado de una transferencia: este Mac, la conexión propia de un host (sección SFTP),
+/// la conexión de una pestaña abierta (panel de archivos) o una cuenta S3 / R2 / Spaces.
 public enum TransferEndpoint: Hashable, Sendable {
     case local
     case host(String)
     case tab(UUID, label: String)
+    case s3(UUID, label: String)
 
     public var isLocal: Bool { self == .local }
 
@@ -14,7 +15,7 @@ public enum TransferEndpoint: Hashable, Sendable {
         switch self {
         case .local: "este Mac"
         case .host(let alias): alias
-        case .tab(_, let label): label
+        case .tab(_, let label), .s3(_, let label): label
         }
     }
 }

@@ -153,7 +153,7 @@ final class SFTPService: ObservableObject {
 
     private func remote(_ endpoint: TransferEndpoint) async throws -> RemoteFileSystem {
         switch endpoint {
-        case .local: throw FileSystemError.unavailable
+        case .local, .s3: throw FileSystemError.unavailable
         case .host(let alias): return try await remoteFileSystem(alias)
         case .tab(let id, _):
             guard let fileSystem = tabs[id] else { throw FileSystemError.failed("Se cerró la pestaña de ese servidor.") }

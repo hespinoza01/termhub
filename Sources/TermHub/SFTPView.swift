@@ -117,7 +117,7 @@ struct SFTPView: View {
                     model.error = (error as? FileSystemError)?.message ?? error.localizedDescription
                 }
             }
-        case .tab, nil: break
+        case .tab, .s3, nil: break
         }
     }
 
