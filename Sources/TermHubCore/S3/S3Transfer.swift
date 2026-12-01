@@ -313,7 +313,12 @@ public enum S3Transfer {
     /// homónima (S3 permite ambos) no se toca.
     static func replacesFolder(_ client: S3Client, bucket: String, key: String, replace: Bool) async throws -> Bool {
         guard replace else { return false }
-        return try await client.head(bucket: bucket, key: key) == nil
+        do {
+            return try await client.head(bucket: bucket, key: key) == nil
+        } catch FileSystemError.failed {
+            // Sin permiso de lectura (403) no se sabe qué había: la carpeta se conserva.
+            return false
+        }
     }
 
     /// Tras reemplazar una carpeta con un archivo: lo que había bajo `key/` se borra.

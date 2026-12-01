@@ -209,7 +209,7 @@ import Testing
         // Reemplazar una carpeta con algo que está dentro de ella: rechazado sin borrar nada.
         fake.put("datos", "fotos/fotos/1.jpg", Data())
         fake.put("datos", "fotos/otra.jpg", Data())
-        await #expect(throws: FileSystemError.self) {
+        await #expect(throws: FileSystemError.failed("No se puede reemplazar una carpeta con algo que está dentro de ella.")) {
             try await S3Transfer.transfer(from: .s3(s3), path: "/datos/fotos/fotos", isDirectory: true, size: nil,
                                           to: .s3(s3), path: "/datos/fotos", replace: true) { _ in }
         }
