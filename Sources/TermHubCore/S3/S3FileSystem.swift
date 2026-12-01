@@ -51,21 +51,19 @@ public struct S3FileSystem: FileSystem {
         let directory = FilePaths.normalized(path)
         let listing = try await client.listAll(bucket: bucket, prefix: prefix, delimiter: "/", limit: Self.listLimit)
         var entries: [FileEntry] = []
-        var hasMarker = false
         for folder in listing.prefixes {
             let name = String(folder.dropFirst(prefix.count).dropLast())
             guard Self.isListable(name) else { continue }
             entries.append(FileEntry(name: name, path: FilePaths.join(directory, name), kind: .directory))
         }
         for object in listing.objects {
-            if object.key == prefix { hasMarker = true; continue }
             let name = String(object.key.dropFirst(prefix.count))
             guard Self.isListable(name) else { continue }
             entries.append(FileEntry(name: name, path: FilePaths.join(directory, name), kind: .file,
                                      size: object.size, modified: object.modified))
         }
-        if entries.isEmpty, !hasMarker, !key.isEmpty {
-            // Sin nada bajo el prefijo: o es un archivo, o no existe.
+        if listing.objects.isEmpty, listing.prefixes.isEmpty, !key.isEmpty {
+            // Sin nada bajo el prefijo (ni su marcador): o es un archivo, o no existe.
             if try await client.head(bucket: bucket, key: key) != nil { throw FileSystemError.notADirectory(directory) }
             throw FileSystemError.notFound(directory)
         }
