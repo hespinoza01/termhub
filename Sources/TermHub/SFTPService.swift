@@ -19,6 +19,8 @@ final class SFTPService: ObservableObject {
     let finished = PassthroughSubject<TransferJob, Never>()
     /// Host de TermHub con contraseña: el maestro la toma del Keychain vía askpass.
     var passwordHost: (String) -> ManagedHost? = { _ in nil }
+    /// Archivos de una cuenta S3 (los da `S3Service`).
+    var s3FileSystem: (UUID) throws -> S3FileSystem = { _ in throw FileSystemError.unavailable }
 
     private var connections: [String: MasterConnection] = [:]
     /// Apertura en curso por host: las llamadas concurrentes esperan la misma.
@@ -126,6 +128,8 @@ final class SFTPService: ObservableObject {
                 if from.isLocal {
                     let source = URL(fileURLWithPath: job.source)
                     size = await Task.detached { FileTransfer.localSize(of: source) }.value
+                } else if case .s3(let id, _) = from, let s3 = try? s3FileSystem(id) {
+                    size = await S3Transfer.size(of: job.source, in: s3)
                 } else if let remote = try? await remote(from) {
                     size = await FileTransfer.remoteSize(of: job.source, in: remote)
                 } else {
@@ -148,7 +152,20 @@ final class SFTPService: ObservableObject {
     // MARK: Privado
 
     private func fileSystem(for endpoint: TransferEndpoint) async throws -> any FileSystem {
-        endpoint.isLocal ? LocalFileSystem() : try await remote(endpoint)
+        switch endpoint {
+        case .local: LocalFileSystem()
+        case .s3(let id, _): try s3FileSystem(id)
+        case .host, .tab: try await remote(endpoint)
+        }
+    }
+
+    /// Extremo resuelto para `S3Transfer`.
+    private func side(_ endpoint: TransferEndpoint) async throws -> S3Transfer.Side {
+        switch endpoint {
+        case .local: .local
+        case .s3(let id, _): .s3(try s3FileSystem(id))
+        case .host, .tab: .remote(try await remote(endpoint))
+        }
     }
 
     private func remote(_ endpoint: TransferEndpoint) async throws -> RemoteFileSystem {
@@ -166,6 +183,13 @@ final class SFTPService: ObservableObject {
         let hosts = [job.from, job.to].compactMap { if case .host(let alias) = $0 { alias } else { nil } }
         for alias in hosts { lastUse[alias] = Date() }
         defer { for alias in hosts { lastUse[alias] = Date() } }
+        // Con S3 en algún lado, decide el par de extremos.
+        if case .s3 = job.from {
+            return try await transferS3(job, to: destination, replace: replace, progress: progress)
+        }
+        if case .s3 = job.to {
+            return try await transferS3(job, to: destination, replace: replace, progress: progress)
+        }
         switch job.direction {
         case .upload:
             try await FileTransfer.upload(URL(fileURLWithPath: job.source), to: remote(job.to), path: destination,
@@ -178,6 +202,13 @@ final class SFTPService: ObservableObject {
                                          size: job.total, to: remote(job.to), path: destination, replace: replace,
                                          progress: progress)
         }
+    }
+
+    private func transferS3(_ job: TransferJob, to destination: String, replace: Bool,
+                            progress: @escaping FileTransfer.Progress) async throws {
+        try await S3Transfer.transfer(from: side(job.from), path: job.source, isDirectory: job.isDirectory,
+                                      size: job.total, to: side(job.to), path: destination, replace: replace,
+                                      progress: progress)
     }
 
     private func connection(for alias: String) throws -> MasterConnection {

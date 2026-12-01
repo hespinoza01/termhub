@@ -173,6 +173,40 @@ public final class HostCatalog {
         write { try $0.deletePortForward(id) }
     }
 
+    // MARK: - Cuentas S3
+
+    /// Cuentas S3 guardadas; vacío si la BD no está disponible.
+    public func s3Accounts() -> [S3Account] {
+        guard let database else { return [] }
+        do {
+            return try database.s3Accounts()
+        } catch {
+            warnings.append("No se pudieron leer las cuentas S3: \(error.localizedDescription)")
+            return []
+        }
+    }
+
+    public func saveS3Account(_ account: S3Account) -> String? {
+        do {
+            try account.validate()
+        } catch let invalid as S3Account.Invalid {
+            return switch invalid {
+            case .name: "Nombre inválido: hasta 64 caracteres y sin saltos de línea."
+            case .endpoint: "Endpoint inválido: usa https://host (o https://host:puerto), sin ruta."
+            case .region: "Región inválida: minúsculas, números y guiones (p. ej. us-east-1 o auto)."
+            case .accessKeyId: "Access Key ID inválido: letras, números y -_. sin espacios."
+            case .bucket: "Bucket inválido: de 3 a 63 caracteres (letras, números y -_.)."
+            }
+        } catch {
+            return error.localizedDescription
+        }
+        return write { try $0.upsertS3Account(account) }
+    }
+
+    public func deleteS3Account(_ id: UUID) -> String? {
+        write { try $0.deleteS3Account(id) }
+    }
+
     // MARK: - Persistencia
 
     /// Ejecuta una escritura y recarga el estado desde la BD.
