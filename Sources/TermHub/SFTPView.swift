@@ -298,6 +298,8 @@ struct FilePane: View {
                 .padding(.vertical, 4)
                 .background(Color.orange.opacity(0.12))
             }
+            searchBar
+            if model.searchResults != nil || model.isSearching { searchBanner }
             columns
             Divider()
             content
@@ -351,16 +353,77 @@ struct FilePane: View {
         .frame(height: 32)
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.secondaryText)
+            TextField("Filtrar · ↩ busca en subcarpetas", text: $model.filter)
+                .textFieldStyle(.plain)
+                .onSubmit { model.search(model.filter) }
+            if !model.filter.isEmpty {
+                Button { model.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless).foregroundStyle(Theme.secondaryText).help("Limpiar filtro")
+            }
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 8)
+        .frame(height: 24)
+        .background(Theme.field, in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+        .disabled(model.fileSystem == nil || model.directory.isEmpty)
+    }
+
+    private var searchBanner: some View {
+        HStack(spacing: 6) {
+            if model.isSearching {
+                ProgressView().controlSize(.small)
+                Text("Buscando «\(model.searchQuery)» en subcarpetas…")
+            } else if let results = model.searchResults {
+                Image(systemName: "magnifyingglass")
+                Text(results.truncated
+                     ? "Primeros \(results.entries.count) resultados de «\(model.searchQuery)»"
+                     : "\(results.entries.count) resultado\(results.entries.count == 1 ? "" : "s") de «\(model.searchQuery)» en subcarpetas")
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button("Volver a la carpeta") { model.clearSearch() }.buttonStyle(.borderless)
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Theme.accent.opacity(0.10))
+    }
+
     private var columns: some View {
         HStack {
-            Text("Nombre").frame(maxWidth: .infinity, alignment: .leading)
-            Text("Tamaño").frame(width: 80, alignment: .trailing)
-            Text("Modificado").frame(width: 130, alignment: .leading)
+            columnButton("Nombre", .name).frame(maxWidth: .infinity, alignment: .leading)
+            columnButton("Tamaño", .size).frame(width: 80, alignment: .trailing)
+            columnButton("Modificado", .modified).frame(width: 130, alignment: .leading)
         }
         .font(.system(size: 10, weight: .medium))
         .foregroundStyle(Theme.secondaryText)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
+    }
+
+    private func columnButton(_ title: String, _ key: PaneSort) -> some View {
+        Button { model.sort(by: key) } label: {
+            HStack(spacing: 2) {
+                Text(title)
+                if model.sort == key { Image(systemName: model.ascending ? "chevron.up" : "chevron.down").font(.system(size: 8)) }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("Ordenar por \(title.lowercased())")
+    }
+
+    /// En los resultados de búsqueda: la carpeta del resultado, relativa a la actual.
+    private func location(of entry: FileEntry) -> String? {
+        guard model.searchResults != nil else { return nil }
+        let parent = FilePaths.parent(entry.path)
+        let base = model.directory == "/" ? "" : model.directory
+        guard parent != model.directory else { return nil }
+        return parent.hasPrefix(base + "/") ? String(parent.dropFirst(base.count + 1)) : parent
     }
 
     @ViewBuilder
@@ -388,13 +451,17 @@ struct FilePane: View {
             .frame(maxHeight: .infinity)
         } else if model.fileSystem == nil || (model.isLoading && model.entries.isEmpty) {
             ProgressView().frame(maxHeight: .infinity)
+        } else if model.isSearching && model.searchResults == nil {
+            ProgressView().frame(maxHeight: .infinity)
         } else if model.visibleEntries.isEmpty {
-            Text("Carpeta vacía").foregroundStyle(Theme.secondaryText).frame(maxHeight: .infinity)
+            Text(model.searchResults != nil ? "Sin resultados"
+                 : model.filter.isEmpty ? "Carpeta vacía" : "Nada coincide con «\(model.filter)»")
+                .foregroundStyle(Theme.secondaryText).frame(maxHeight: .infinity)
         } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(model.visibleEntries) { entry in
-                        PaneRow(entry: entry, isSelected: model.selection.contains(entry.path))
+                        PaneRow(entry: entry, location: location(of: entry), isSelected: model.selection.contains(entry.path))
                             .onTapGesture(count: 2) { model.activate(entry) }
                             .simultaneousGesture(TapGesture().onEnded { select(entry) })
                             .onDrag { dragProvider(for: entry) }
@@ -419,6 +486,15 @@ struct FilePane: View {
             NSPasteboard.general.setString(entry.path, forType: .string)
         }
         if entry.kind == .file, let s3 = model.fileSystem as? S3FileSystem {
+            if s3.publicBaseURL != nil {
+                let files = targets.filter { $0.kind == .file }
+                Button(files.count > 1 ? "Copiar \(files.count) links públicos" : "Copiar link público") {
+                    let links = files.compactMap { s3.publicURL($0.path)?.absoluteString }
+                    guard !links.isEmpty else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(links.joined(separator: "\n"), forType: .string)
+                }
+            }
             SignedLinkMenu(fileSystem: s3, path: entry.path) { model.operationError = $0 }
         }
         Divider()
@@ -481,12 +557,19 @@ struct FilePane: View {
 
 private struct PaneRow: View {
     let entry: FileEntry
+    /// Carpeta del resultado de una búsqueda (relativa a la actual).
+    var location: String?
     let isSelected: Bool
 
     var body: some View {
         HStack {
             Label {
-                Text(entry.name).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(entry.name).lineLimit(1).truncationMode(.middle)
+                    if let location {
+                        Text(location).foregroundStyle(Theme.secondaryText).lineLimit(1).truncationMode(.head)
+                    }
+                }
             } icon: {
                 Image(systemName: entry.kind == .directory ? "folder.fill" : (entry.isSymlink ? "link" : "doc"))
                     .foregroundStyle(entry.kind == .directory ? Theme.accent : Theme.secondaryText)
