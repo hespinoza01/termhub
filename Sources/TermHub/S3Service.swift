@@ -37,7 +37,8 @@ final class S3Service: ObservableObject {
             throw FileSystemError.failed("Falta el Secret Access Key de \(account.name). Edita la cuenta para guardarlo.")
         }
         let fileSystem = S3FileSystem(client: try account.client(secret: secret), bucket: account.bucket,
-                                      cacheDirectory: Self.cache, cacheName: "s3-" + id.uuidString.lowercased())
+                                      cacheDirectory: Self.cache, cacheName: "s3-" + id.uuidString.lowercased(),
+                                      publicBaseURL: account.publicBaseURL)
         fileSystems[id] = fileSystem
         return fileSystem
     }

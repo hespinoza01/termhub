@@ -196,6 +196,8 @@ public final class HostCatalog {
             case .region: "Región inválida: minúsculas, números y guiones (p. ej. us-east-1 o auto)."
             case .accessKeyId: "Access Key ID inválido: letras, números y -_. sin espacios."
             case .bucket: "Bucket inválido: de 3 a 63 caracteres (letras, números y -_.)."
+            case .publicURL: "Dominio público inválido: usa https://dominio (puede llevar ruta), sin espacios ni ?#."
+            case .publicURLWithoutBucket: "El dominio público necesita un bucket fijo: es el dominio de ese bucket."
             }
         } catch {
             return error.localizedDescription

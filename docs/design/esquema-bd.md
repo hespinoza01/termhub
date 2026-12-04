@@ -92,6 +92,7 @@ CREATE TABLE s3_account (
     access_key_id TEXT NOT NULL,                -- identificador de la llave (no secreto)
     bucket        TEXT,                         -- bucket fijo; NULL = listar buckets
     path_style    INTEGER NOT NULL DEFAULT 0 CHECK (path_style IN (0, 1)),
+    public_url    TEXT,                         -- v6: dominio público del bucket fijo; NULL = sin URL pública
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     deleted_at    TEXT
@@ -116,6 +117,7 @@ Las migraciones las aplica GRDB y quedan registradas en su tabla `grdb_migration
 | `v3` | `host.use_termhub_agent` (solo `ADD COLUMN` con default). |
 | `v4` | Tabla `port_forward` (túneles). Solo agrega una tabla; un build anterior la ignora. |
 | `v5` | Tabla `s3_account` (cuentas S3 / R2 / Spaces). Solo agrega una tabla; un build anterior la ignora. |
+| `v6` | `s3_account.public_url` (solo `ADD COLUMN` que acepta NULL; un build v5 la ignora). |
 
 Otro cliente puede leer esa tabla para saber la versión del esquema; no debe modificarla.
 
@@ -148,6 +150,8 @@ columnas agregadas tienen default, pero al exportar `termhub.conf` omite lo que 
 - `s3_account`: validar como `S3Account.validate()`. `endpoint` solo `https://host[:puerto]`
   (sin usuario, ruta ni query); `region` en minúsculas, números y `-`; `access_key_id` con
   letras, números y `-_.`; `bucket` de 3 a 63 caracteres (letras, números y `-_.`, sin empezar
-  con `-` ni `.`); `name` sin caracteres de control y de 64 caracteres como máximo.
+  con `-` ni `.`); `name` sin caracteres de control y de 64 caracteres como máximo;
+  `public_url` solo con `bucket` y como `https://host[/ruta]` (sin usuario, query, fragmento,
+  espacios ni caracteres de control).
 - El secret de una cuenta S3 nunca va a esta BD: vive en el Keychain (servicio `TermHub S3`,
   cuenta = `id`). Al borrar la cuenta (borrado lógico) se borra también ese ítem.

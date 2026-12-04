@@ -32,7 +32,7 @@ import Testing
             ManagedHost(alias: "web", hostName: "10.0.0.5", user: "root", port: 2222, useBitwardenAgent: true),
         ])
         let applied = try database.writer.read { db in try TermHubDatabase.migrator.appliedMigrations(db) }
-        #expect(applied == ["v1", "v2", "v3", "v4", "v5"])
+        #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v6"])
 
         let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
         let backups = files.filter { $0.hasPrefix("termhub.sqlite.v1-") && $0.hasSuffix(".bak") }

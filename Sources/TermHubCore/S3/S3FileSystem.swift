@@ -14,14 +14,17 @@ public struct S3FileSystem: FileSystem {
     let cacheDirectory: URL
     /// Carpeta de la caché para las copias locales (una por cuenta).
     let cacheName: String
+    /// Dominio público del bucket fijo (`S3Account.publicBaseURL`).
+    public let publicBaseURL: URL?
 
     /// Objetos que recorre a lo más una búsqueda o un listado recursivo.
     static let scanLimit = 50_000
     /// Entradas que muestra a lo más una carpeta.
     static let listLimit = 10_000
 
-    public init(client: S3Client, bucket: String?, cacheDirectory: URL, cacheName: String) {
+    public init(client: S3Client, bucket: String?, cacheDirectory: URL, cacheName: String, publicBaseURL: URL? = nil) {
         self.client = client
+        self.publicBaseURL = bucket == nil ? nil : publicBaseURL
         self.bucket = bucket
         self.cacheDirectory = cacheDirectory
         self.cacheName = cacheName
@@ -244,6 +247,14 @@ public struct S3FileSystem: FileSystem {
     public func presignedURL(_ path: String, expires: Int) throws -> URL {
         let (bucket, key) = try object(path)
         return client.presignedURL(bucket: bucket, key: key, expires: expires)
+    }
+
+    /// URL pública (sin firma) de un archivo del bucket fijo: el dominio público + la clave
+    /// codificada por segmento. `nil` si la cuenta no tiene dominio público o es otro bucket.
+    public func publicURL(_ path: String) -> URL? {
+        guard let base = publicBaseURL, let (bucket, key) = Self.location(path), bucket == self.bucket,
+              !key.isEmpty else { return nil }
+        return URL(string: base.absoluteString + S3Signer.encodePath(key))
     }
 
     // MARK: - Ayudas

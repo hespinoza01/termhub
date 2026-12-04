@@ -136,4 +136,20 @@ import Testing
         let url = try fs.presignedURL("/datos/docs/MAIN.md", expires: 3600)
         #expect(url.absoluteString.contains("/datos/docs/MAIN.md?") && url.absoluteString.contains("X-Amz-Expires=3600"))
     }
+
+    @Test func publicURLOnlyForFixedBucketFiles() throws {
+        let cache = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fake = FakeS3()
+        let base = URL(string: "https://cdn.ejemplo.com/assets")!
+        let fs = S3FileSystem(client: try fake.client(), bucket: "fotos", cacheDirectory: cache, cacheName: "c",
+                              publicBaseURL: base)
+        #expect(fs.publicURL("/fotos/2026/día 1/a+b.jpg")?.absoluteString
+                == "https://cdn.ejemplo.com/assets/2026/d%C3%ADa%201/a%2Bb.jpg")
+        #expect(fs.publicURL("/otro/a.jpg") == nil)
+        #expect(fs.publicURL("/fotos") == nil)
+        // Sin bucket fijo no hay dominio que aplicar.
+        let any = S3FileSystem(client: try fake.client(), bucket: nil, cacheDirectory: cache, cacheName: "c",
+                               publicBaseURL: base)
+        #expect(any.publicBaseURL == nil && any.publicURL("/fotos/a.jpg") == nil)
+    }
 }

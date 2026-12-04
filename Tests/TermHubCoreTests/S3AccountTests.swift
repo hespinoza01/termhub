@@ -47,6 +47,55 @@ import Testing
         }
     }
 
+    @Test func v6AddsPublicURLKeepingAccounts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("termhub.sqlite")
+        let id = UUID()
+        do {
+            let queue = try DatabaseQueue(path: url.path)
+            try TermHubDatabase.migrator.migrate(queue, upTo: "v5")
+            try queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO s3_account (id, name, provider, endpoint, region, access_key_id, bucket, path_style,
+                                            created_at, updated_at)
+                    VALUES (?, 'Fotos', 'r2', 'https://abc.r2.cloudflarestorage.com', 'auto', 'AK', 'mis-fotos', 0, 'x', 'x')
+                    """, arguments: [id.uuidString.lowercased()])
+            }
+            try queue.close()
+        }
+        let database = try TermHubDatabase.open(at: url)
+        let accounts = try database.s3Accounts()
+        #expect(accounts.map(\.id) == [id] && accounts[0].publicURL == nil)
+        var account = accounts[0]
+        account.publicURL = "https://cdn.ejemplo.com"
+        try database.upsertS3Account(account, now: now)
+        #expect(try database.s3Accounts() == [account])
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(files.contains { $0.hasPrefix("termhub.sqlite.v5-") && $0.hasSuffix(".bak") })
+    }
+
+    @Test func publicURLValidation() throws {
+        func failure(_ publicURL: String?, bucket: String? = "mis-fotos") -> S3Account.Invalid? {
+            var account = r2()
+            (account.publicURL, account.bucket) = (publicURL, bucket)
+            do { try account.validate() } catch let error as S3Account.Invalid { return error } catch { return nil }
+            return nil
+        }
+        for valid in ["https://cdn.ejemplo.com", "https://pub-123.r2.dev/", "https://cdn.ejemplo.com/assets"] {
+            #expect(failure(valid) == nil, "\(valid)")
+        }
+        for invalid in ["http://cdn.ejemplo.com", "cdn.ejemplo.com", "https://", "https://u@cdn.com",
+                        "https://cdn.com?x=1", "https://cdn.com/#a", "https://cdn .com", "https://cdn.com/a b"] {
+            #expect(failure(invalid) == .publicURL, "\(invalid)")
+        }
+        #expect(failure("https://cdn.ejemplo.com", bucket: nil) == .publicURLWithoutBucket)
+        var account = r2()
+        account.publicURL = "https://cdn.ejemplo.com/assets//"
+        #expect(account.publicBaseURL?.absoluteString == "https://cdn.ejemplo.com/assets")
+    }
+
     @Test func crudAndSoftDelete() throws {
         let database = try TermHubDatabase.inMemory()
         var fotos = r2()

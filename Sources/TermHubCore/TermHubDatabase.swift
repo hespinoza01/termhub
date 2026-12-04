@@ -165,6 +165,12 @@ public final class TermHubDatabase: Sendable {
                 );
                 """)
         }
+        // Dominio público opcional de la cuenta (URL pública de los objetos del bucket fijo).
+        // Solo agrega una columna que acepta NULL: un build v5 la ignora; revertir = restaurar
+        // el respaldo .bak o dejar la columna (no rompe nada).
+        migrator.registerMigration("v6") { db in
+            try db.execute(sql: "ALTER TABLE s3_account ADD COLUMN public_url TEXT")
+        }
         return migrator
     }
 
@@ -342,14 +348,15 @@ public final class TermHubDatabase: Sendable {
     public func s3Accounts() throws -> [S3Account] {
         try writer.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT id, name, provider, endpoint, region, access_key_id, bucket, path_style
+                SELECT id, name, provider, endpoint, region, access_key_id, bucket, path_style, public_url
                 FROM s3_account WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE, created_at, rowid
                 """).compactMap { row -> S3Account? in
                 guard let id = UUID(uuidString: row["id"]),
                       let provider = S3Account.Provider(rawValue: row["provider"]) else { return nil }
                 let account = S3Account(id: id, name: row["name"], provider: provider, endpoint: row["endpoint"],
                                         region: row["region"], accessKeyId: row["access_key_id"],
-                                        bucket: row["bucket"], pathStyle: row["path_style"] == 1)
+                                        bucket: row["bucket"], pathStyle: row["path_style"] == 1,
+                                        publicURL: row["public_url"])
                 return (try? account.validate()) != nil ? account : nil
             }
         }
@@ -362,15 +369,16 @@ public final class TermHubDatabase: Sendable {
             let stamp = Self.timestamp(now)
             try db.execute(sql: """
                 INSERT INTO s3_account (id, name, provider, endpoint, region, access_key_id, bucket, path_style,
-                                        created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        public_url, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, provider = excluded.provider,
                     endpoint = excluded.endpoint, region = excluded.region, access_key_id = excluded.access_key_id,
-                    bucket = excluded.bucket, path_style = excluded.path_style, updated_at = excluded.updated_at,
+                    bucket = excluded.bucket, path_style = excluded.path_style, public_url = excluded.public_url,
+                    updated_at = excluded.updated_at,
                     deleted_at = NULL
                 """, arguments: [account.id.uuidString.lowercased(), account.name, account.provider.rawValue,
                                  account.endpoint, account.region, account.accessKeyId, account.bucket,
-                                 account.pathStyle ? 1 : 0, stamp, stamp])
+                                 account.pathStyle ? 1 : 0, account.publicURL, stamp, stamp])
         }
     }
 

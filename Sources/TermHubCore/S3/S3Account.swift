@@ -48,16 +48,20 @@ public struct S3Account: Identifiable, Equatable, Sendable {
     /// Bucket fijo: el explorador abre directo ahí. `nil` = lista los buckets.
     public var bucket: String?
     public var pathStyle: Bool
+    /// Dominio público del bucket fijo (p. ej. el dominio propio o `pub-….r2.dev` de R2):
+    /// `https://host[/ruta]`. La URL pública de un objeto es esta base + su clave.
+    public var publicURL: String?
 
     public init(id: UUID = UUID(), name: String, provider: Provider, endpoint: String, region: String,
-                accessKeyId: String, bucket: String? = nil, pathStyle: Bool? = nil) {
+                accessKeyId: String, bucket: String? = nil, pathStyle: Bool? = nil, publicURL: String? = nil) {
         (self.id, self.name, self.provider, self.endpoint) = (id, name, provider, endpoint)
         (self.region, self.accessKeyId, self.bucket) = (region, accessKeyId, bucket)
         self.pathStyle = pathStyle ?? provider.defaultPathStyle
+        self.publicURL = publicURL
     }
 
     public enum Invalid: Error, Equatable {
-        case name, endpoint, region, accessKeyId, bucket
+        case name, endpoint, region, accessKeyId, bucket, publicURL, publicURLWithoutBucket
     }
 
     /// La BD solo chequea tipos; `s3Accounts()` vuelve a validar al leer.
@@ -77,6 +81,24 @@ public struct S3Account: Identifiable, Equatable, Sendable {
                   bucket.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) })
             else { throw Invalid.bucket }
         }
+        if publicURL != nil {
+            guard bucket != nil else { throw Invalid.publicURLWithoutBucket }
+            guard publicBaseURL != nil else { throw Invalid.publicURL }
+        }
+    }
+
+    /// `nil` si no hay dominio público o no es `https://host[/ruta]` (sin usuario, query ni
+    /// fragmento). La base vuelve sin `/` final.
+    public var publicBaseURL: URL? {
+        guard var text = publicURL, text.count <= 255 else { return nil }
+        while text.hasSuffix("/") { text.removeLast() }
+        guard let url = URL(string: text), url.scheme?.lowercased() == "https",
+              let host = url.host(percentEncoded: false), !host.isEmpty,
+              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-".contains($0)) }),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              !text.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || $0 == " " })
+        else { return nil }
+        return url
     }
 
     /// `nil` si no es `https://host[:puerto]` (sin usuario, ruta, query ni fragmento).

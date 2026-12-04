@@ -32,6 +32,7 @@ struct S3AccountEditorView: View {
     @State private var secret = ""
     @State private var bucket = ""
     @State private var pathStyle = false
+    @State private var publicURL = ""
     @State private var error: String?
     @State private var testResult: String?
     @State private var testing = false
@@ -68,8 +69,12 @@ struct S3AccountEditorView: View {
                 }
                 Section {
                     TextField("Bucket", text: $bucket, prompt: Text("Opcional"))
+                    TextField("Dominio público", text: $publicURL, prompt: Text("Opcional · https://cdn.ejemplo.com"))
+                        .disabled(bucket.trimmingCharacters(in: .whitespaces).isEmpty)
                 } footer: {
-                    Text("Con un bucket fijo el explorador abre directo ahí (necesario si las llaves solo ven ese bucket).")
+                    Text("Con un bucket fijo el explorador abre directo ahí (necesario si las llaves solo ven ese bucket). "
+                         + "Si el bucket tiene dominio público (dominio propio o r2.dev en R2), los archivos tendrán «Copiar link público».")
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .formStyle(.grouped)
@@ -122,6 +127,7 @@ struct S3AccountEditorView: View {
         }
         (id, name, provider, region) = (account.id, account.name, account.provider, account.region)
         (accessKeyId, bucket, pathStyle) = (account.accessKeyId, account.bucket ?? "", account.pathStyle)
+        publicURL = account.publicURL ?? ""
         endpoint = account.endpoint
         let suffix = ".r2.cloudflarestorage.com"
         if account.provider == .r2, let host = account.endpointURL?.host(), host.hasSuffix(suffix) {
@@ -133,11 +139,13 @@ struct S3AccountEditorView: View {
 
     private var account: S3Account {
         let trimmedBucket = bucket.trimmingCharacters(in: .whitespaces)
+        let trimmedPublic = publicURL.trimmingCharacters(in: .whitespaces)
         return S3Account(id: id, name: name.trimmingCharacters(in: .whitespaces), provider: provider,
                          endpoint: endpoint.trimmingCharacters(in: .whitespaces),
                          region: region.trimmingCharacters(in: .whitespaces),
                          accessKeyId: accessKeyId.trimmingCharacters(in: .whitespaces),
-                         bucket: trimmedBucket.isEmpty ? nil : trimmedBucket, pathStyle: pathStyle)
+                         bucket: trimmedBucket.isEmpty ? nil : trimmedBucket, pathStyle: pathStyle,
+                         publicURL: trimmedBucket.isEmpty || trimmedPublic.isEmpty ? nil : trimmedPublic)
     }
 
     private func save() {
