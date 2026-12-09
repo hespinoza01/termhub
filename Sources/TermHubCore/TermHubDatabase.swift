@@ -66,7 +66,19 @@ public final class TermHubDatabase: Sendable {
     private static var configuration: Configuration {
         var config = Configuration()
         config.foreignKeysEnabled = true
+        config.prepareDatabase { db in db.add(function: foldFunction) }
         return config
+    }
+
+    /// `th_fold(texto)`: sin mayúsculas ni acentos, para buscar en español (el `LIKE` de
+    /// SQLite solo ignora mayúsculas ASCII). Solo para consultas, nunca en el esquema: otro
+    /// cliente no la tiene.
+    static let foldFunction = DatabaseFunction("th_fold", argumentCount: 1, pure: true) { values in
+        String.fromDatabaseValue(values[0]).map(fold)
+    }
+
+    static func fold(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
     }
 
     // MARK: - Esquema
@@ -170,6 +182,24 @@ public final class TermHubDatabase: Sendable {
         // el respaldo .bak o dejar la columna (no rompe nada).
         migrator.registerMigration("v6") { db in
             try db.execute(sql: "ALTER TABLE s3_account ADD COLUMN public_url TEXT")
+        }
+        // Registro de actividad (sección Logs). Solo una tabla nueva sin relación con las
+        // demás: un build v6 la ignora; revertir = restaurar el respaldo .bak o ignorarla.
+        // Nunca guarda secretos ni contenido de archivos (ver `ActivityLog`).
+        migrator.registerMigration("v7") { db in
+            try db.execute(sql: """
+                CREATE TABLE activity_log (
+                    id       INTEGER PRIMARY KEY,
+                    at       TEXT NOT NULL,
+                    category TEXT NOT NULL CHECK (category IN ('connection', 'transfer', 'tunnel', 'agent', 'files', 'git')),
+                    level    TEXT NOT NULL CHECK (level IN ('info', 'warning', 'error')),
+                    subject  TEXT,
+                    message  TEXT NOT NULL,
+                    detail   TEXT
+                );
+                CREATE INDEX activity_log_at ON activity_log(at);
+                CREATE INDEX activity_log_category_at ON activity_log(category, at);
+                """)
         }
         return migrator
     }
