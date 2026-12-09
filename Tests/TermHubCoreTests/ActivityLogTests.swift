@@ -88,6 +88,19 @@ import Testing
         #expect(entry.detail?.hasPrefix("línea 1\nlínea 2") == true && entry.detail?.count == ActivityLog.detailLimit)
     }
 
+    @Test func redactsCredentialsInURLs() async throws {
+        let log = try log()
+        try await log.append(.git, .error, subject: "https://ana:tok3n@git.ejemplo.com/repo.git", message: "Falló: Push",
+                             detail: "fatal: unable to access 'https://ana:ghp_SECRETO@github.com/a/b.git/': 403\n"
+                                + "GET https://b.s3.amazonaws.com/k?X-Amz-Credential=AKIA%2F1&X-Amz-Signature=abc123&x=1", at: now)
+        let entry = try #require(try await log.entries().first)
+        #expect(entry.subject == "https://***@git.ejemplo.com/repo.git")
+        #expect(entry.detail?.contains("ghp_SECRETO") == false && entry.detail?.contains("https://***@github.com/a/b.git/") == true)
+        #expect(entry.detail?.contains("X-Amz-Credential=***&X-Amz-Signature=***&x=1") == true)
+        // Correos y rutas sin esquema no se tocan.
+        #expect(ActivityLog.redacted("ana@ejemplo.com /srv/a@b") == "ana@ejemplo.com /srv/a@b")
+    }
+
     @Test func pruneByAgeAndCountAndClear() async throws {
         let log = try log()
         for day in 0..<5 {

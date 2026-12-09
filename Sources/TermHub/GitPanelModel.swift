@@ -305,7 +305,8 @@ final class GitPanelModel: ObservableObject {
     }
 
     private static func firstLine(_ text: String) -> String {
-        String(text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "")
+        // Solo el título y recortado: el mensaje es texto libre del usuario.
+        String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(100))
     }
 
     private func confirm(_ title: String, detail: String, action: String) -> Bool {

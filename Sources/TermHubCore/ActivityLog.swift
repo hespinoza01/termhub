@@ -68,9 +68,9 @@ public struct ActivityLog: Sendable {
             try db.execute(sql: """
                 INSERT INTO activity_log (at, category, level, subject, message, detail) VALUES (?, ?, ?, ?, ?, ?)
                 """, arguments: [TermHubDatabase.timestamp(date), category.rawValue, level.rawValue,
-                                 subject.map { Self.clip(Self.oneLine($0), Self.subjectLimit) },
-                                 Self.clip(Self.oneLine(message), Self.messageLimit),
-                                 detail.map { Self.clip($0, Self.detailLimit) }])
+                                 subject.map { Self.clip(Self.oneLine(Self.redacted($0)), Self.subjectLimit) },
+                                 Self.clip(Self.oneLine(Self.redacted(message)), Self.messageLimit),
+                                 detail.map { Self.clip(Self.redacted($0), Self.detailLimit) }])
         }
     }
 
@@ -133,6 +133,23 @@ public struct ActivityLog: Sendable {
     }
 
     // MARK: - Ayudas
+
+    /// Red de seguridad para textos que vienen de otros programas (stderr de git o ssh):
+    /// tapa el usuario y la contraseña de una URL (`https://user:token@host`) y las firmas
+    /// y credenciales de una URL prefirmada de S3.
+    static func redacted(_ text: String) -> String {
+        var result = text
+        for (pattern, template) in redactions {
+            result = pattern.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result),
+                                                      withTemplate: template)
+        }
+        return result
+    }
+
+    private nonisolated(unsafe) static let redactions: [(NSRegularExpression, String)] = [
+        (try! NSRegularExpression(pattern: #"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@"#), "$1***@"),
+        (try! NSRegularExpression(pattern: #"(?i)(X-Amz-(?:Signature|Credential|Security-Token)=)[^&\s]+"#), "$1***"),
+    ]
 
     static func clip(_ text: String, _ limit: Int) -> String {
         text.count <= limit ? text : String(text.prefix(limit - 1)) + "…"

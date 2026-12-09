@@ -18,6 +18,7 @@ final class LogService: ObservableObject {
 
     private let log: ActivityLog?
     private var pruneTask: Task<Void, Never>?
+    private var bumpPending = false
 
     init(log: ActivityLog?) {
         self.log = log
@@ -50,7 +51,8 @@ final class LogService: ObservableObject {
         Task {
             do {
                 try await log.append(category, level, subject: subject, message: message, detail: detail, at: date)
-                revision += 1
+                lastError = nil
+                bump()
             } catch {
                 lastError = "No se pudo guardar el registro: \(error.localizedDescription)"
             }
@@ -60,7 +62,9 @@ final class LogService: ObservableObject {
     func entries(_ filter: ActivityFilter, limit: Int) async -> [ActivityEntry] {
         guard let log else { return [] }
         do {
-            return try await log.entries(filter, limit: limit)
+            let entries = try await log.entries(filter, limit: limit)
+            lastError = nil
+            return entries
         } catch {
             lastError = "No se pudo leer el registro: \(error.localizedDescription)"
             return []
@@ -71,6 +75,7 @@ final class LogService: ObservableObject {
         guard let log else { return }
         do {
             try await log.clear()
+            lastError = nil
             revision += 1
         } catch {
             lastError = "No se pudo borrar el registro: \(error.localizedDescription)"
@@ -79,7 +84,23 @@ final class LogService: ObservableObject {
 
     private func prune() async {
         guard let log else { return }
-        if (try? await log.prune()) ?? 0 > 0 { revision += 1 }
+        do {
+            if try await log.prune() > 0 { bump() }
+        } catch {
+            lastError = "No se pudo limpiar el registro viejo: \(error.localizedDescription)"
+        }
+    }
+
+    /// Junta los avisos de una ráfaga (una transferencia de muchos archivos, un borrado
+    /// masivo) en una sola recarga de la vista.
+    private func bump() {
+        guard !bumpPending else { return }
+        bumpPending = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            bumpPending = false
+            revision += 1
+        }
     }
 
     // MARK: - Ayudas para las fuentes

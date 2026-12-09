@@ -13,6 +13,7 @@ struct LogsView: View {
     @State private var expanded: Set<Int64> = []
     @State private var confirmingClear = false
     @State private var exportError: String?
+    @State private var isExporting = false
 
     static let limit = 2_000
 
@@ -82,8 +83,8 @@ struct LogsView: View {
             }
             .labelsHidden()
             .frame(width: 200)
-            Button { export() } label: { Label("Exportar…", systemImage: "square.and.arrow.up") }
-                .disabled(entries.isEmpty)
+            Button { export() } label: { Label(isExporting ? "Exportando…" : "Exportar…", systemImage: "square.and.arrow.up") }
+                .disabled(entries.isEmpty || isExporting)
                 .help("Guardar lo que se ve (con los filtros) en un archivo .txt")
             Button(role: .destructive) { confirmingClear = true } label: { Label("Borrar todo", systemImage: "trash") }
                 .disabled(!logs.isAvailable)
@@ -195,20 +196,26 @@ struct LogsView: View {
         panel.allowedContentTypes = [.plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let filter = filter
+        isExporting = true
         Task {
-            // Todo lo que coincide con los filtros, no solo lo que cabe en pantalla.
+            // Todo lo que coincide con los filtros, no solo lo que cabe en pantalla. El texto
+            // se arma y se escribe fuera del hilo principal (pueden ser 20 000 filas).
             let all = await logs.entries(filter, limit: ActivityLog.maxRows)
-            do {
-                try Data(Self.text(for: all).utf8).write(to: url, options: .atomic)
-                exportError = nil
-            } catch {
-                exportError = "No se pudo exportar: \(error.localizedDescription)"
-            }
+            let result = await Task.detached { () -> String? in
+                do {
+                    try Data(Self.text(for: all).utf8).write(to: url, options: .atomic)
+                    return nil
+                } catch {
+                    return "No se pudo exportar: \(error.localizedDescription)"
+                }
+            }.value
+            exportError = result
+            isExporting = false
         }
     }
 
     /// Una entrada por línea; el detalle va debajo, sangrado.
-    static func text(for entries: [ActivityEntry]) -> String {
+    nonisolated static func text(for entries: [ActivityEntry]) -> String {
         let format = Date.VerbatimFormatStyle(
             format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
             timeZone: .current, calendar: Calendar(identifier: .gregorian))
