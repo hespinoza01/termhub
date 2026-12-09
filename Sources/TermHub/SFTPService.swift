@@ -12,7 +12,9 @@ final class SFTPService: ObservableObject {
         fileprivate let continuation: CheckedContinuation<ConflictDecision, Never>
     }
 
-    @Published private(set) var states: [String: MasterConnection.State] = [:]
+    @Published private(set) var states: [String: MasterConnection.State] = [:] {
+        didSet { logConnectionChanges(from: oldValue) }
+    }
     @Published private(set) var jobs: [TransferJob] = []
     @Published var pendingConflict: PendingConflict?
     /// Trabajos que terminaron bien (para refrescar el panel de destino, en SFTP o en una pestaña).
@@ -46,6 +48,7 @@ final class SFTPService: ObservableObject {
             }))
         queue.onChange = { [weak self] in self?.jobs = self?.queue.jobs ?? [] }
         queue.onFinished = { [weak self] job in self?.finished.send(job) }
+        queue.onCompleted = { job, seconds in Self.logCompleted(job, seconds: seconds) }
         queue.resolver = { [weak self] job in
             await withCheckedContinuation { continuation in
                 guard let self else { return continuation.resume(returning: ConflictDecision(choice: .skip, applyToAll: false)) }
@@ -59,6 +62,40 @@ final class SFTPService: ObservableObject {
     }
 
     func state(of alias: String) -> MasterConnection.State { states[alias] ?? .closed }
+
+    // MARK: Registro
+
+    private func logConnectionChanges(from old: [String: MasterConnection.State]) {
+        for alias in Set(old.keys).union(states.keys) {
+            let before = old[alias] ?? .closed, after = states[alias] ?? .closed
+            guard before != after else { continue }
+            switch after {
+            case .ready: LogService.record(.connection, .info, subject: alias, "Conexión SFTP lista")
+            case .failed(let reason):
+                LogService.record(.connection, .error, subject: alias, "No se pudo conectar por SFTP", detail: reason)
+            case .closed where before == .ready: LogService.record(.connection, .info, subject: alias, "Conexión SFTP cerrada")
+            case .closed, .connecting: break
+            }
+        }
+    }
+
+    private static func logCompleted(_ job: TransferJob, seconds: TimeInterval) {
+        let route = "\(job.from.label) → \(job.to.label)"
+        let detail = "\(job.source) → \(job.destination)"
+        let size = job.total.map { " · " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? ""
+        switch job.state {
+        case .done:
+            LogService.record(.transfer, .info, subject: route,
+                              "Copiado «\(job.name)»\(size) en \(LogService.duration(seconds))", detail: detail)
+        case .skipped:
+            LogService.record(.transfer, .info, subject: route, "Se saltó «\(job.name)»: ya existía", detail: detail)
+        case .cancelled:
+            LogService.record(.transfer, .warning, subject: route, "Se canceló «\(job.name)»", detail: detail)
+        case .failed(let reason):
+            LogService.record(.transfer, .error, subject: route, "Falló «\(job.name)»", detail: detail + "\n" + reason)
+        case .queued, .running: break
+        }
+    }
 
     // MARK: Conexiones
 

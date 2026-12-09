@@ -109,6 +109,8 @@ public final class TransferQueue {
     public var onChange: (() -> Void)?
     /// Un trabajo terminó bien (para refrescar el panel de destino).
     public var onFinished: ((TransferJob) -> Void)?
+    /// Un trabajo llegó a un estado final (hecho, saltado, fallido o cancelado), con lo que tardó.
+    public var onCompleted: ((TransferJob, TimeInterval) -> Void)?
     /// Pregunta al usuario qué hacer con un destino que ya existe.
     public var resolver: ((TransferJob) async -> ConflictDecision)?
 
@@ -138,6 +140,7 @@ public final class TransferQueue {
         } else if let index = jobs.firstIndex(where: { $0.id == id }), !jobs[index].state.isFinished {
             jobs[index].state = .cancelled
             changed()
+            onCompleted?(jobs[index], 0)
         }
     }
 
@@ -177,6 +180,12 @@ public final class TransferQueue {
 
     private func run(_ id: UUID) async {
         guard var job = job(id) else { return }
+        let started = Date()
+        defer {
+            if let finished = self.job(id), finished.state.isFinished {
+                onCompleted?(finished, Date().timeIntervalSince(started))
+            }
+        }
         update(id) { $0.state = .running(bytes: 0, total: $0.total, bytesPerSecond: 0) }
         do {
             var replace = false

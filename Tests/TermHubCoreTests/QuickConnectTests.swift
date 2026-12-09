@@ -51,9 +51,12 @@ import Testing
     /// `exit` normal o con código del shell remoto: sale sin esperar; 255 (fallo de ssh) avisa.
     @Test func pausesOnlyWhenSSHFails() async throws {
         // Salida normal: solo el aviso de cierre con el token de la pestaña.
-        #expect(try await run("true") == (0, "\u{1B}]777;notify;termhub-exit;tok\u{07}"))
+        #expect(try await run("true") == (0, "\u{1B}]777;notify;termhub-exit;tok:0\u{07}"))
         #expect(try await run("(exit 3)").0 == 3)
-        #expect(try await run("(exit 3)").1 == "\u{1B}]777;notify;termhub-exit;tok\u{07}")
+        #expect(try await run("(exit 3)").1 == "\u{1B}]777;notify;termhub-exit;tok:3\u{07}")
+        #expect(SSHHost.exitCode(fromCloseNotification: "tok:3", token: "tok") == 3)
+        #expect(SSHHost.exitCode(fromCloseNotification: "otro:3", token: "tok") == nil)
+        #expect(SSHHost.exitCode(fromCloseNotification: "tok", token: "tok") == nil)
         let failed = try await run("(exit 255)")
         #expect(failed.0 == 255)
         #expect(failed.1.contains("La conexión falló"))

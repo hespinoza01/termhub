@@ -186,6 +186,9 @@ public final class HostCatalog {
         }
     }
 
+    /// Registro de actividad sobre la misma BD; `nil` si no está disponible.
+    public var activityLog: ActivityLog? { database.map(ActivityLog.init) }
+
     public func saveS3Account(_ account: S3Account) -> String? {
         do {
             try account.validate()

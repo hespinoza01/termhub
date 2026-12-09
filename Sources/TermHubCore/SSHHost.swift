@@ -55,18 +55,25 @@ public struct SSHHost: Identifiable, Hashable, Sendable {
     /// pestaña corre un comando, así que al salir bien el envoltorio avisa a TermHub
     /// (OSC 777 con el token de la pestaña) y la app la cierra. Si ssh mismo falla
     /// (código 255: no conectó, se cortó) antes espera Enter para que el error quede a la vista.
+    /// El aviso lleva `<token>:<código de salida>`.
     public static func pausingOnConnectionFailure(_ command: String) -> String {
         let script = command + #"; s=$?; if [ "$s" -eq 255 ]; then "#
             + #"printf '\n\033[2m[La conexión falló o se cortó. Presiona Enter para cerrar.]\033[0m'; read _; fi; "#
-            + #"printf '\033]777;notify;\#(closeNotificationTitle);%s\a' "$\#(closeTokenVariable)"; exit "$s""#
+            + #"printf '\033]777;notify;\#(closeNotificationTitle);%s:%s\a' "$\#(closeTokenVariable)" "$s"; exit "$s""#
         return "/bin/sh -c " + singleQuoted(script)
+    }
+
+    /// Código de salida del aviso de cierre de la pestaña con `token`; `nil` si es de otra.
+    public static func exitCode(fromCloseNotification body: String, token: String) -> Int32? {
+        guard body.hasPrefix(token + ":") else { return nil }
+        return Int32(body.dropFirst(token.count + 1))
     }
 
     /// Para comandos de un solo uso (`ssh-copy-id`): siempre espera Enter, para que el
     /// resultado o el error quede a la vista antes de cerrar la pestaña.
     public static func pausingAlways(_ command: String) -> String {
         let script = command + #"; s=$?; printf '\n\033[2m[Terminó con código %s. Presiona Enter para cerrar.]\033[0m' "$s"; "#
-            + #"read _; printf '\033]777;notify;\#(closeNotificationTitle);%s\a' "$\#(closeTokenVariable)"; exit "$s""#
+            + #"read _; printf '\033]777;notify;\#(closeNotificationTitle);%s:%s\a' "$\#(closeTokenVariable)" "$s"; exit "$s""#
         return "/bin/sh -c " + singleQuoted(script)
     }
 

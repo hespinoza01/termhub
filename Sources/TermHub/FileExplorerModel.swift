@@ -396,7 +396,8 @@ final class FileExplorerModel: ObservableObject {
         guard let clipboard, let fileSystem, let destination = target ?? directory else { return }
         // Lo cortado se suelta aunque falle a medias: lo ya movido no existe en su origen.
         if clipboard.cut { self.clipboard = nil }
-        perform { [weak self] in
+        let names = clipboard.entries.count == 1 ? "«\(clipboard.entries[0].name)»" : "\(clipboard.entries.count) elementos"
+        perform(clipboard.cut ? "Mover \(names)" : "Pegar \(names)", detail: destination) { [weak self] in
             var existing = Set(try await fileSystem.list(destination).map(\.name))
             var last: String?
             for entry in clipboard.entries {
@@ -425,7 +426,7 @@ final class FileExplorerModel: ObservableObject {
     func newFile(named name: String, in directory: String? = nil) {
         guard let fileSystem, let parent = directory ?? self.directory, validate(name) else { return }
         let path = FilePaths.join(parent, name)
-        perform { [weak self] in
+        perform("Crear archivo «\(name)»", detail: path) { [weak self] in
             try await fileSystem.createFile(path)
             await self?.editor.open(FileEntry(name: name, path: path, kind: .file))
             return path
@@ -435,7 +436,7 @@ final class FileExplorerModel: ObservableObject {
     func newFolder(named name: String, in directory: String? = nil) {
         guard let fileSystem, let parent = directory ?? self.directory, validate(name) else { return }
         let path = FilePaths.join(parent, name)
-        perform {
+        perform("Crear carpeta «\(name)»", detail: path) {
             try await fileSystem.makeDirectory(path)
             return path
         }
@@ -444,7 +445,7 @@ final class FileExplorerModel: ObservableObject {
     func rename(_ entry: FileEntry, to name: String) {
         guard let fileSystem, validate(name), name != entry.name else { return }
         let path = FilePaths.join(FilePaths.parent(entry.path), name)
-        perform { [weak self] in
+        perform("Renombrar «\(entry.name)» a «\(name)»", detail: entry.path) { [weak self] in
             try await fileSystem.rename(entry.path, to: path)
             await self?.editorLost(entry.path)
             return path
@@ -455,7 +456,7 @@ final class FileExplorerModel: ObservableObject {
     func duplicate(_ entry: FileEntry) {
         guard let fileSystem else { return }
         let parent = FilePaths.parent(entry.path)
-        perform {
+        perform("Duplicar «\(entry.name)»", detail: entry.path) {
             let existing = Set(try await fileSystem.list(parent).map(\.name))
             let name = FileNaming.copyName(for: entry.name, isDirectory: entry.kind == .directory && !entry.isSymlink,
                                            existing: existing)
@@ -469,7 +470,7 @@ final class FileExplorerModel: ObservableObject {
     /// nunca lo que apunta. Ni `/`, ni el home, ni una carpeta que lo contenga.
     func delete(_ entry: FileEntry) {
         guard let fileSystem else { return }
-        perform { [weak self] in
+        perform("Borrar «\(entry.name)»", detail: entry.path) { [weak self] in
             let home: String
             if let cached = await self?.homeDirectory {
                 home = cached
@@ -502,7 +503,9 @@ final class FileExplorerModel: ObservableObject {
     }
 
     /// Corre una operación (una a la vez), recarga la carpeta y selecciona lo que devuelva.
-    private func perform(_ operation: @escaping @Sendable () async throws -> String?) {
+    /// `action` y `detail` (la ruta) van al registro de actividad, nunca el contenido.
+    private func perform(_ action: String, detail: String,
+                         _ operation: @escaping @Sendable () async throws -> String?) {
         guard !isWorking else {
             notice = "Espera a que termine la operación en curso."
             return
@@ -513,12 +516,15 @@ final class FileExplorerModel: ObservableObject {
             defer { isWorking = false }
             do {
                 let created = try await operation()
+                LogService.record(.files, .info, subject: LogService.subject(of: fileSystem), action, detail: detail)
                 if let created, FilePaths.parent(created) == directory.map(FilePaths.normalized) {
                     selection = created
                 }
                 if searchResults != nil { searchSubfolders() }
             } catch {
                 operationError = Self.message(for: error)
+                LogService.record(.files, .error, subject: LogService.subject(of: fileSystem), "No se pudo: \(action)",
+                                  detail: detail + "\n" + (operationError ?? ""))
             }
             refresh()
         }
