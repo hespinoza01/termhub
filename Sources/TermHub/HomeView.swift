@@ -22,8 +22,8 @@ struct HomeView: View {
                     SFTPView(sftp: store.sftp, s3: store.s3)
                 case .s3:
                     S3View(s3: store.s3, sftp: store.sftp)
-                default:
-                    PlaceholderSection(section: store.section)
+                case .logs:
+                    LogsView(logs: store.logs)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -69,28 +69,5 @@ private struct SidebarItem: View {
             .contentShape(Rectangle())
             .onTapGesture(perform: action)
             .onHover { hovering = $0 }
-    }
-}
-
-private struct PlaceholderSection: View {
-    let section: HomeSection
-
-    private var phase: String {
-        switch section {
-        case .keychain, .knownHosts: "fase 1"
-        case .portForwarding: "fase 2"
-        case .sftp: "fase 3"
-        case .s3: "fase 4"
-        case .logs: "fase 5"
-        case .hosts: "una fase posterior"
-        }
-    }
-
-    var body: some View {
-        ContentUnavailableView(
-            section.rawValue,
-            systemImage: section.symbol,
-            description: Text("Disponible en la \(phase).")
-        )
     }
 }
