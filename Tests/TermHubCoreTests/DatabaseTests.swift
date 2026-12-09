@@ -12,7 +12,7 @@ import Testing
             (try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'grdb_%' AND name NOT LIKE 'sqlite_%' ORDER BY name"),
              try String.fetchOne(db, sql: "SELECT sql FROM sqlite_master WHERE name = 'host_alias_live'"))
         }
-        #expect(tables == ["app_meta", "host", "host_group", "host_metadata", "port_forward", "s3_account"])
+        #expect(tables == ["activity_log", "app_meta", "host", "host_group", "host_metadata", "port_forward", "s3_account"])
         #expect(indexSQL?.contains("WHERE deleted_at IS NULL") == true)
     }
 
