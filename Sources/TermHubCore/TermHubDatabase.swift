@@ -145,6 +145,32 @@ public final class TermHubDatabase: Sendable {
                 CREATE INDEX port_forward_host ON port_forward(host_alias) WHERE deleted_at IS NULL;
                 """)
         }
+        // Cuentas S3 / R2 / Spaces. Igual que v4: solo una tabla nueva, sin tocar las demás;
+        // una BD v5 se revierte a v4 restaurando el respaldo (o ignorando la tabla). El
+        // secret no está aquí: vive en el Keychain ("TermHub S3", cuenta = id).
+        migrator.registerMigration("v5") { db in
+            try db.execute(sql: """
+                CREATE TABLE s3_account (
+                    id            TEXT PRIMARY KEY NOT NULL,
+                    name          TEXT NOT NULL,
+                    provider      TEXT NOT NULL CHECK (provider IN ('aws', 'r2', 'spaces', 'custom')),
+                    endpoint      TEXT NOT NULL,
+                    region        TEXT NOT NULL,
+                    access_key_id TEXT NOT NULL,
+                    bucket        TEXT,
+                    path_style    INTEGER NOT NULL DEFAULT 0 CHECK (path_style IN (0, 1)),
+                    created_at    TEXT NOT NULL,
+                    updated_at    TEXT NOT NULL,
+                    deleted_at    TEXT
+                );
+                """)
+        }
+        // Dominio público opcional de la cuenta (URL pública de los objetos del bucket fijo).
+        // Solo agrega una columna que acepta NULL: un build v5 la ignora; revertir = restaurar
+        // el respaldo .bak o dejar la columna (no rompe nada).
+        migrator.registerMigration("v6") { db in
+            try db.execute(sql: "ALTER TABLE s3_account ADD COLUMN public_url TEXT")
+        }
         return migrator
     }
 
@@ -312,6 +338,56 @@ public final class TermHubDatabase: Sendable {
             let stamp = Self.timestamp(now)
             try db.execute(sql: """
                 UPDATE port_forward SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL
+                """, arguments: [stamp, stamp, id.uuidString.lowercased()])
+        }
+    }
+
+    // MARK: - Cuentas S3
+
+    /// Cuentas vivas, por nombre. Una fila que ya no valida (editada a mano) se omite.
+    public func s3Accounts() throws -> [S3Account] {
+        try writer.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT id, name, provider, endpoint, region, access_key_id, bucket, path_style, public_url
+                FROM s3_account WHERE deleted_at IS NULL ORDER BY name COLLATE NOCASE, created_at, rowid
+                """).compactMap { row -> S3Account? in
+                guard let id = UUID(uuidString: row["id"]),
+                      let provider = S3Account.Provider(rawValue: row["provider"]) else { return nil }
+                let account = S3Account(id: id, name: row["name"], provider: provider, endpoint: row["endpoint"],
+                                        region: row["region"], accessKeyId: row["access_key_id"],
+                                        bucket: row["bucket"], pathStyle: row["path_style"] == 1,
+                                        publicURL: row["public_url"])
+                return (try? account.validate()) != nil ? account : nil
+            }
+        }
+    }
+
+    /// Crea o reemplaza la cuenta con ese `id`.
+    public func upsertS3Account(_ account: S3Account, now: Date = Date()) throws {
+        try account.validate()
+        try writer.write { db in
+            let stamp = Self.timestamp(now)
+            try db.execute(sql: """
+                INSERT INTO s3_account (id, name, provider, endpoint, region, access_key_id, bucket, path_style,
+                                        public_url, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET name = excluded.name, provider = excluded.provider,
+                    endpoint = excluded.endpoint, region = excluded.region, access_key_id = excluded.access_key_id,
+                    bucket = excluded.bucket, path_style = excluded.path_style, public_url = excluded.public_url,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL
+                """, arguments: [account.id.uuidString.lowercased(), account.name, account.provider.rawValue,
+                                 account.endpoint, account.region, account.accessKeyId, account.bucket,
+                                 account.pathStyle ? 1 : 0, account.publicURL, stamp, stamp])
+        }
+    }
+
+    /// Borrado lógico. El secret del Keychain lo borra quien llama (`S3Credentials.delete`).
+    public func deleteS3Account(_ id: UUID, now: Date = Date()) throws {
+        try writer.write { db in
+            let stamp = Self.timestamp(now)
+            try db.execute(sql: """
+                UPDATE s3_account SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL
                 """, arguments: [stamp, stamp, id.uuidString.lowercased()])
         }
     }

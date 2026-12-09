@@ -3,14 +3,15 @@ import SwiftUI
 import TermHubCore
 import UniformTypeIdentifiers
 
-/// Sección SFTP: dos paneles, cada uno con este Mac o un host guardado (como Termius), y la
-/// cola abajo. Entre dos servidores los bytes pasan por este Mac, en streaming.
+/// Sección SFTP: dos paneles, cada uno con este Mac, un host guardado (como Termius) o una
+/// cuenta S3, y la cola abajo. Entre dos servidores los bytes pasan por este Mac, en streaming.
 struct SFTPView: View {
     @EnvironmentObject private var store: SessionStore
     @ObservedObject var sftp: SFTPService
+    @ObservedObject var s3: S3Service
     @StateObject private var left = DirectoryPaneModel()
     @StateObject private var right = DirectoryPaneModel()
-    /// "local", "host:<alias>" o "" (sin elegir).
+    /// "local", "host:<alias>", "s3:<id>" o "" (sin elegir).
     @AppStorage("sftpLeft") private var leftKey = "local"
     @AppStorage("sftpRight") private var rightKey = ""
     @State private var showQueue = true
@@ -41,6 +42,7 @@ struct SFTPView: View {
         return VStack(spacing: 0) {
             paneBar(side)
             FilePane(model: model(side), side: side, endpoint: endpoint, hosts: store.hosts.map(\.alias),
+                     accounts: s3.accounts,
                      onChoose: { open(side, key: $0) },
                      onDropPaths: { from, sourceKey, paths in
                          // El panel de origen pudo cambiar de host mientras se arrastraba.
@@ -54,7 +56,9 @@ struct SFTPView: View {
 
     private func paneBar(_ side: PaneSide) -> some View {
         HStack(spacing: 8) {
-            EndpointMenu(selection: key(side), hosts: store.hosts.map(\.alias)) { open(side, key: $0) }
+            EndpointMenu(selection: key(side), hosts: store.hosts.map(\.alias), accounts: s3.accounts) {
+                open(side, key: $0)
+            }
                 .frame(maxWidth: 220, alignment: .leading)
             if case .host(let alias) = endpoint(side) { ConnectionStatus(state: sftp.state(of: alias)) }
             Spacer()
@@ -88,23 +92,43 @@ struct SFTPView: View {
 
     private func model(_ side: PaneSide) -> DirectoryPaneModel { side == .left ? left : right }
     private func key(_ side: PaneSide) -> String { side == .left ? leftKey : rightKey }
-    private func endpoint(_ side: PaneSide) -> TransferEndpoint? { Self.endpoint(key(side)) }
+    private func endpoint(_ side: PaneSide) -> TransferEndpoint? { Self.endpoint(key(side), accounts: s3.accounts) }
 
-    static func endpoint(_ key: String) -> TransferEndpoint? {
+    /// `nil` sin elegir, o si la cuenta S3 ya no existe.
+    static func endpoint(_ key: String, accounts: [S3Account]) -> TransferEndpoint? {
         if key == "local" { return .local }
         if key.hasPrefix("host:"), case let alias = String(key.dropFirst(5)), !alias.isEmpty { return .host(alias) }
+        if key.hasPrefix("s3:"), let id = UUID(uuidString: String(key.dropFirst(3))),
+           let account = accounts.first(where: { $0.id == id }) {
+            return .s3(id, label: account.name)
+        }
         return nil
+    }
+
+    static func key(for endpoint: TransferEndpoint?) -> String? {
+        switch endpoint {
+        case .local: "local"
+        case .host(let alias): "host:" + alias
+        case .s3(let id, _): "s3:" + id.uuidString.lowercased()
+        case .tab, nil: nil
+        }
     }
 
     private func open(_ side: PaneSide, key: String) {
         if side == .left { leftKey = key } else { rightKey = key }
         sftp.activeHosts = Set([leftKey, rightKey].compactMap {
-            if case .host(let alias) = Self.endpoint($0) { alias } else { nil }
+            if case .host(let alias) = Self.endpoint($0, accounts: s3.accounts) { alias } else { nil }
         })
         let model = model(side)
         model.attach(nil)
-        switch Self.endpoint(key) {
+        switch Self.endpoint(key, accounts: s3.accounts) {
         case .local: model.attach(LocalFileSystem())
+        case .s3(let id, _):
+            do {
+                model.attach(try s3.fileSystem(id))
+            } catch {
+                model.error = (error as? FileSystemError)?.message ?? error.localizedDescription
+            }
         case .host(let alias):
             Task {
                 do {
@@ -176,6 +200,7 @@ extension FileEntry {
 private struct EndpointMenu: View {
     let selection: String
     let hosts: [String]
+    let accounts: [S3Account]
     let choose: (String) -> Void
 
     var body: some View {
@@ -185,6 +210,15 @@ private struct EndpointMenu: View {
             ForEach(hosts, id: \.self) { alias in
                 Button { choose("host:" + alias) } label: { Label(alias, systemImage: "server.rack") }
             }
+            if !accounts.isEmpty {
+                Section("Almacenamiento") {
+                    ForEach(accounts) { account in
+                        Button { choose("s3:" + account.id.uuidString.lowercased()) } label: {
+                            Label(account.name, systemImage: "cloud")
+                        }
+                    }
+                }
+            }
         } label: {
             Label(title, systemImage: icon).lineLimit(1)
         }
@@ -193,17 +227,19 @@ private struct EndpointMenu: View {
     }
 
     private var title: String {
-        switch SFTPView.endpoint(selection) {
+        switch SFTPView.endpoint(selection, accounts: accounts) {
         case .local: "Este Mac"
         case .host(let alias): alias
+        case .s3(_, let label): label
         default: "Elegir host"
         }
     }
 
     private var icon: String {
-        switch SFTPView.endpoint(selection) {
+        switch SFTPView.endpoint(selection, accounts: accounts) {
         case .local: "laptopcomputer"
         case .host: "server.rack"
+        case .s3: "cloud"
         default: "plus.circle"
         }
     }
@@ -229,23 +265,18 @@ private struct ConnectionStatus: View {
 /// siguiente el extremo (`host:<alias>`) y luego las rutas, una por línea.
 private let dragPrefix = "termhub-sftp:"
 
-private struct FilePane: View {
+struct FilePane: View {
     @ObservedObject var model: DirectoryPaneModel
     let side: PaneSide
     let endpoint: TransferEndpoint?
     let hosts: [String]
+    let accounts: [S3Account]
     let onChoose: (String) -> Void
     let onDropPaths: (PaneSide, String, [String]) -> Void
     let onDropURLs: ([URL]) -> Void
     let onRetry: () -> Void
     private var isRemote: Bool { endpoint.map { !$0.isLocal } ?? false }
-    private var endpointKey: String? {
-        switch endpoint {
-        case .local: "local"
-        case .host(let alias): "host:" + alias
-        default: nil
-        }
-    }
+    private var endpointKey: String? { SFTPView.key(for: endpoint) }
     @State private var creatingFolder = false
     @State private var renaming: FileEntry?
     @State private var newName = ""
@@ -267,6 +298,8 @@ private struct FilePane: View {
                 .padding(.vertical, 4)
                 .background(Color.orange.opacity(0.12))
             }
+            searchBar
+            if model.searchResults != nil || model.isSearching { searchBanner }
             columns
             Divider()
             content
@@ -320,16 +353,77 @@ private struct FilePane: View {
         .frame(height: 32)
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.secondaryText)
+            TextField("Filtrar · ↩ busca en subcarpetas", text: $model.filter)
+                .textFieldStyle(.plain)
+                .onSubmit { model.search(model.filter) }
+            if !model.filter.isEmpty {
+                Button { model.filter = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless).foregroundStyle(Theme.secondaryText).help("Limpiar filtro")
+            }
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 8)
+        .frame(height: 24)
+        .background(Theme.field, in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+        .disabled(model.fileSystem == nil || model.directory.isEmpty)
+    }
+
+    private var searchBanner: some View {
+        HStack(spacing: 6) {
+            if model.isSearching {
+                ProgressView().controlSize(.small)
+                Text("Buscando «\(model.searchQuery)» en subcarpetas…")
+            } else if let results = model.searchResults {
+                Image(systemName: "magnifyingglass")
+                Text(results.truncated
+                     ? "Primeros \(results.entries.count) resultados de «\(model.searchQuery)»"
+                     : "\(results.entries.count) resultado\(results.entries.count == 1 ? "" : "s") de «\(model.searchQuery)» en subcarpetas")
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button("Volver a la carpeta") { model.clearSearch() }.buttonStyle(.borderless)
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Theme.accent.opacity(0.10))
+    }
+
     private var columns: some View {
         HStack {
-            Text("Nombre").frame(maxWidth: .infinity, alignment: .leading)
-            Text("Tamaño").frame(width: 80, alignment: .trailing)
-            Text("Modificado").frame(width: 130, alignment: .leading)
+            columnButton("Nombre", .name).frame(maxWidth: .infinity, alignment: .leading)
+            columnButton("Tamaño", .size).frame(width: 80, alignment: .trailing)
+            columnButton("Modificado", .modified).frame(width: 130, alignment: .leading)
         }
         .font(.system(size: 10, weight: .medium))
         .foregroundStyle(Theme.secondaryText)
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
+    }
+
+    private func columnButton(_ title: String, _ key: PaneSort) -> some View {
+        Button { model.sort(by: key) } label: {
+            HStack(spacing: 2) {
+                Text(title)
+                if model.sort == key { Image(systemName: model.ascending ? "chevron.up" : "chevron.down").font(.system(size: 8)) }
+            }
+        }
+        .buttonStyle(.plain)
+        .help("Ordenar por \(title.lowercased())")
+    }
+
+    /// En los resultados de búsqueda: la carpeta del resultado, relativa a la actual.
+    private func location(of entry: FileEntry) -> String? {
+        guard model.searchResults != nil else { return nil }
+        let parent = FilePaths.parent(entry.path)
+        let base = model.directory == "/" ? "" : model.directory
+        guard parent != model.directory else { return nil }
+        return parent.hasPrefix(base + "/") ? String(parent.dropFirst(base.count + 1)) : parent
     }
 
     @ViewBuilder
@@ -339,9 +433,9 @@ private struct FilePane: View {
                 Image(systemName: "folder.fill").font(.system(size: 26)).foregroundStyle(Theme.secondaryText)
                     .frame(width: 60, height: 60).background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 14))
                 Text("Conectar a un host").font(.headline)
-                Text("Elige este Mac o un host guardado para ver sus archivos.\nTermHub abre su propia conexión.")
+                Text("Elige este Mac, un host guardado o una cuenta S3 para ver sus archivos.\nTermHub abre su propia conexión.")
                     .multilineTextAlignment(.center).foregroundStyle(Theme.secondaryText).font(.system(size: 12))
-                EndpointMenu(selection: "", hosts: hosts, choose: onChoose)
+                EndpointMenu(selection: "", hosts: hosts, accounts: accounts, choose: onChoose)
                     .padding(.horizontal, 12).padding(.vertical, 6)
                     .background(Theme.sidebar, in: RoundedRectangle(cornerRadius: 8))
             }
@@ -357,13 +451,17 @@ private struct FilePane: View {
             .frame(maxHeight: .infinity)
         } else if model.fileSystem == nil || (model.isLoading && model.entries.isEmpty) {
             ProgressView().frame(maxHeight: .infinity)
+        } else if model.isSearching && model.searchResults == nil {
+            ProgressView().frame(maxHeight: .infinity)
         } else if model.visibleEntries.isEmpty {
-            Text("Carpeta vacía").foregroundStyle(Theme.secondaryText).frame(maxHeight: .infinity)
+            Text(model.searchResults != nil ? "Sin resultados"
+                 : model.filter.isEmpty ? "Carpeta vacía" : "Nada coincide con «\(model.filter)»")
+                .foregroundStyle(Theme.secondaryText).frame(maxHeight: .infinity)
         } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(model.visibleEntries) { entry in
-                        PaneRow(entry: entry, isSelected: model.selection.contains(entry.path))
+                        PaneRow(entry: entry, location: location(of: entry), isSelected: model.selection.contains(entry.path))
                             .onTapGesture(count: 2) { model.activate(entry) }
                             .simultaneousGesture(TapGesture().onEnded { select(entry) })
                             .onDrag { dragProvider(for: entry) }
@@ -386,6 +484,18 @@ private struct FilePane: View {
         Button("Copiar ruta") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(entry.path, forType: .string)
+        }
+        if entry.kind == .file, let s3 = model.fileSystem as? S3FileSystem {
+            if s3.publicBaseURL != nil {
+                let files = targets.filter { $0.kind == .file }
+                Button(files.count > 1 ? "Copiar \(files.count) links públicos" : "Copiar link público") {
+                    let links = files.compactMap { s3.publicURL($0.path)?.absoluteString }
+                    guard !links.isEmpty else { return }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(links.joined(separator: "\n"), forType: .string)
+                }
+            }
+            SignedLinkMenu(fileSystem: s3, path: entry.path) { model.operationError = $0 }
         }
         Divider()
         Button(targets.count > 1 ? "Borrar \(targets.count) elementos…" : "Borrar…", role: .destructive) { deleting = targets }
@@ -447,12 +557,19 @@ private struct FilePane: View {
 
 private struct PaneRow: View {
     let entry: FileEntry
+    /// Carpeta del resultado de una búsqueda (relativa a la actual).
+    var location: String?
     let isSelected: Bool
 
     var body: some View {
         HStack {
             Label {
-                Text(entry.name).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(entry.name).lineLimit(1).truncationMode(.middle)
+                    if let location {
+                        Text(location).foregroundStyle(Theme.secondaryText).lineLimit(1).truncationMode(.head)
+                    }
+                }
             } icon: {
                 Image(systemName: entry.kind == .directory ? "folder.fill" : (entry.isSymlink ? "link" : "doc"))
                     .foregroundStyle(entry.kind == .directory ? Theme.accent : Theme.secondaryText)
@@ -474,7 +591,7 @@ private struct PaneRow: View {
 
 // MARK: - Cola
 
-private struct TransferQueueView: View {
+struct TransferQueueView: View {
     @ObservedObject var sftp: SFTPService
     @Binding var expanded: Bool
 
@@ -588,5 +705,33 @@ struct ConflictSheet: View {
         .padding(20)
         .frame(width: 440)
         .interactiveDismissDisabled()
+    }
+}
+
+// MARK: - Link firmado
+
+/// "Copiar link firmado" de un objeto S3: URL prefirmada para descargarlo sin credenciales
+/// hasta que venza. Solo se genera cuando el usuario la pide.
+struct SignedLinkMenu: View {
+    static let durations: [(title: String, seconds: Int)] = [("1 hora", 3600), ("1 día", 86_400), ("7 días", 604_800)]
+
+    let fileSystem: S3FileSystem
+    let path: String
+    let onError: (String) -> Void
+
+    var body: some View {
+        Menu("Copiar link firmado") {
+            ForEach(Self.durations, id: \.seconds) { duration in
+                Button("Vence en \(duration.title)") {
+                    do {
+                        let url = try fileSystem.presignedURL(path, expires: duration.seconds)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                    } catch {
+                        onError((error as? FileSystemError)?.message ?? error.localizedDescription)
+                    }
+                }
+            }
+        }
     }
 }

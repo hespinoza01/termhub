@@ -139,6 +139,8 @@ final class SessionStore: ObservableObject {
     let tunnels: TunnelService
     /// Sección SFTP: conexiones propias y cola de transferencias.
     let sftp = SFTPService()
+    /// Cuentas S3 / R2 / Spaces.
+    let s3: S3Service
     private var didStartTunnels = false
     private var reloadGeneration = 0
     private var didOpenStartupTerminal = false
@@ -151,9 +153,11 @@ final class SessionStore: ObservableObject {
             libraryURL: support.appendingPathComponent("library.json"),
             sshDirectory: sshDirectory)
         tunnels = TunnelService(catalog: catalog)
+        s3 = S3Service(catalog: catalog)
         tunnels.knownAliases = { [unowned self] in Set(hosts.map(\.alias)) }
         tunnels.passwordHost = { [unowned self] alias in managedHosts.first { $0.alias == alias && $0.passwordAuth } }
         sftp.passwordHost = { [unowned self] alias in managedHosts.first { $0.alias == alias && $0.passwordAuth } }
+        sftp.s3FileSystem = { [unowned self] id in try s3.fileSystem(id) }
         sync()
         reloadHosts()
         agent.start()
