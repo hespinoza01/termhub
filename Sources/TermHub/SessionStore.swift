@@ -82,6 +82,7 @@ enum HomeSection: String, CaseIterable, Identifiable {
     case s3 = "S3 / R2 / Spaces"
     case knownHosts = "Known Hosts"
     case logs = "Logs"
+    case help = "Ayuda"
 
     var id: String { rawValue }
 
@@ -94,6 +95,7 @@ enum HomeSection: String, CaseIterable, Identifiable {
         case .s3: "externaldrive.connected.to.line.below"
         case .knownHosts: "checkmark.shield"
         case .logs: "clock.arrow.circlepath"
+        case .help: "questionmark.circle"
         }
     }
 }

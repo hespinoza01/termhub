@@ -24,6 +24,8 @@ struct HomeView: View {
                     S3View(s3: store.s3, sftp: store.sftp)
                 case .logs:
                     LogsView(logs: store.logs)
+                case .help:
+                    HelpView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -36,12 +38,16 @@ private struct HomeSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(HomeSection.allCases) { section in
+            ForEach(HomeSection.allCases.filter { $0 != .help }) { section in
                 SidebarItem(section: section, isSelected: store.section == section) {
                     store.section = section
                 }
             }
             Spacer()
+            // Ayuda abajo, separada de las secciones de trabajo.
+            SidebarItem(section: .help, isSelected: store.section == .help) {
+                store.section = .help
+            }
         }
         .padding(10)
         .frame(width: 190)
