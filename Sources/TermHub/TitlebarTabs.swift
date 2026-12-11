@@ -29,6 +29,13 @@ struct TitlebarTabs: View {
                             store.selectedTab = .session(session.id)
                         }
                     }
+                    if store.isLauncherOpen {
+                        TitlebarTab(title: "Nueva pestaña", symbol: "plus.magnifyingglass",
+                                    isSelected: store.selectedTab == .launcher,
+                                    onClose: { store.closeLauncher() }) {
+                            store.selectedTab = .launcher
+                        }
+                    }
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -38,7 +45,7 @@ struct TitlebarTabs: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(Theme.secondaryText)
-            .help("Nueva terminal (⌘T)")
+            .help("Nueva pestaña (⌘T) · terminal local (⇧⌘T)")
 
             Spacer(minLength: 0)
 

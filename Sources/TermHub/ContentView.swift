@@ -19,6 +19,9 @@ struct ContentView: View {
                     TerminalPane(session: session, isSelected: store.selectedTab == .session(session.id),
                                  showsExplorer: store.isExplorerVisible)
                 }
+                if store.selectedTab == .launcher {
+                    NewTabView()
+                }
             }
         }
         .background(Theme.window)

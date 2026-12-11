@@ -29,8 +29,10 @@ struct TermHubApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Nueva terminal") { store.newTab() }
+                Button("Nueva pestaña") { store.newTab() }
                     .keyboardShortcut("t", modifiers: .command)
+                Button("Nueva terminal local") { store.newLocalTab() }
+                    .keyboardShortcut("t", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Guardar archivo") { store.currentSession?.explorer.editor.save() }

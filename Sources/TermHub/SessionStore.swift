@@ -70,6 +70,8 @@ private extension TerminalConfiguration {
 enum AppTab: Hashable {
     case hosts
     case session(UUID)
+    /// Pestaña nueva: buscador de hosts y pestañas, recientes y terminal local.
+    case launcher
 }
 
 enum HomeSection: String, CaseIterable, Identifiable {
@@ -80,6 +82,7 @@ enum HomeSection: String, CaseIterable, Identifiable {
     case s3 = "S3 / R2 / Spaces"
     case knownHosts = "Known Hosts"
     case logs = "Logs"
+    case help = "Ayuda"
 
     var id: String { rawValue }
 
@@ -92,6 +95,7 @@ enum HomeSection: String, CaseIterable, Identifiable {
         case .s3: "externaldrive.connected.to.line.below"
         case .knownHosts: "checkmark.shield"
         case .logs: "clock.arrow.circlepath"
+        case .help: "questionmark.circle"
         }
     }
 }
@@ -116,6 +120,15 @@ final class SessionStore: ObservableObject {
     /// Panel de archivos a la izquierda de cada terminal (Cmd+B). Oculto al abrir la app:
     /// solo aparece cuando se pide.
     @Published var isExplorerVisible = false
+    /// Hay una pestaña "Nueva pestaña" abierta (siempre la última).
+    @Published private(set) var isLauncherOpen = false
+    /// Alias de los últimos hosts abiertos, el más reciente primero.
+    @Published private(set) var recentAliases: [String] =
+        UserDefaults.standard.stringArray(forKey: SessionStore.recentKey) ?? []
+    /// Pestaña a la que volver si se cierra la pestaña nueva sin elegir nada.
+    private var tabBeforeLauncher: AppTab = .hosts
+    private static let recentKey = "recentHosts"
+    private static let recentLimit = 20
 
     /// Una sola instancia de libghostty para todas las pestañas.
     private let controller = TerminalController(
@@ -177,7 +190,7 @@ final class SessionStore: ObservableObject {
     func openStartupTerminal() {
         guard !didOpenStartupTerminal else { return }
         didOpenStartupTerminal = true
-        newTab()
+        newLocalTab()
     }
 
     // MARK: - Hosts
@@ -342,6 +355,7 @@ final class SessionStore: ObservableObject {
                 remoteCommand = RemoteShellBootstrap.command(resources: resources)
             }
             guard let command = host.sshCommand(controlPath: controlPath, remoteCommand: remoteCommand) else { return }
+            rememberRecent(host.alias)
             let fileSystem = controlPath.map {
                 RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache)
             }
@@ -447,6 +461,11 @@ final class SessionStore: ObservableObject {
         selectedTab = .session(session.id)
     }
 
+    private func rememberRecent(_ alias: String) {
+        recentAliases = Array(([alias] + recentAliases.filter { $0 != alias }).prefix(Self.recentLimit))
+        UserDefaults.standard.set(recentAliases, forKey: Self.recentKey)
+    }
+
     func close(_ id: UUID) {
         // El botón ✕, Cmd+W y el fin del proceso pasan por aquí: no perder ediciones sin avisar.
         if let session = sessions.first(where: { $0.id == id }),
@@ -459,7 +478,7 @@ final class SessionStore: ObservableObject {
         }
         sessions.removeAll { $0.id == id }
         sftp.unregister(tab: id)
-        if current == id { selectedTab = next.map(AppTab.session) ?? .hosts }
+        if current == id { selectedTab = next.map(AppTab.session) ?? (isLauncherOpen ? .launcher : .hosts) }
     }
 
     /// Cmd+W: cierra la sesión activa. La pestaña Hosts es fija: ahí no hace nada,
@@ -467,6 +486,8 @@ final class SessionStore: ObservableObject {
     func closeCurrent() {
         if case let .session(id) = selectedTab {
             close(id)
+        } else if selectedTab == .launcher {
+            closeLauncher()
         } else {
             NSSound.beep()
         }
@@ -505,7 +526,9 @@ final class SessionStore: ObservableObject {
 
     // MARK: - Navegación de pestañas
 
-    private var tabs: [AppTab] { [.hosts] + sessions.map { .session($0.id) } }
+    private var tabs: [AppTab] {
+        [.hosts] + sessions.map { .session($0.id) } + (isLauncherOpen ? [.launcher] : [])
+    }
 
     /// Cmd+1 = Hosts, Cmd+2… = sesiones.
     func selectTab(at index: Int) {
@@ -517,9 +540,47 @@ final class SessionStore: ObservableObject {
         selectedTab = tabs[(index + offset + tabs.count) % tabs.count]
     }
 
-    /// Cmd+T / botón +: abre una terminal local. Hosts queda en su pestaña fija.
+    /// Cmd+T / botón +: abre (o enfoca) la pestaña nueva para elegir host o terminal local.
     func newTab() {
+        if selectedTab != .launcher { tabBeforeLauncher = selectedTab }
+        isLauncherOpen = true
+        selectedTab = .launcher
+    }
+
+    /// Terminal local directa (arranque, Cmd+Shift+T y el botón de la pestaña nueva).
+    func newLocalTab() {
+        if selectedTab == .launcher { isLauncherOpen = false }
         start(title: "Local", command: nil)
+    }
+
+    /// Desde la pestaña nueva: la reemplaza por la sesión del host.
+    func openFromLauncher(_ host: SSHHost) {
+        isLauncherOpen = false
+        open(host)
+        // `open` arma el comando en un Task: mientras, se ve la pestaña anterior.
+        if selectedTab == .launcher { selectedTab = previousTab }
+    }
+
+    /// Desde la pestaña nueva: va a una pestaña ya abierta.
+    func switchFromLauncher(to id: UUID) {
+        guard sessions.contains(where: { $0.id == id }) else { return }
+        isLauncherOpen = false
+        selectedTab = .session(id)
+    }
+
+    func closeLauncher() {
+        guard isLauncherOpen else { return }
+        isLauncherOpen = false
+        if selectedTab == .launcher { selectedTab = previousTab }
+    }
+
+    /// La pestaña de antes de abrir la nueva, si sigue abierta; si no, la última sesión.
+    private var previousTab: AppTab {
+        switch tabBeforeLauncher {
+        case let .session(id) where sessions.contains { $0.id == id }: tabBeforeLauncher
+        case .hosts: .hosts
+        default: sessions.last.map { .session($0.id) } ?? .hosts
+        }
     }
 
     /// Pestaña de terminal seleccionada, si la hay.
