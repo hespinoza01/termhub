@@ -181,18 +181,18 @@ final class GitPanelModel: ObservableObject {
     // MARK: Acciones
 
     func stage(_ files: [GitFileChange]) {
-        perform("Preparando…") { try await $0.stage(files.map(\.path)) }
+        perform("Preparando…", log: "Preparar \(Self.describe(files))") { try await $0.stage(files.map(\.path)) }
     }
 
     func stageAll() {
-        perform("Preparando…") { try await $0.stageAll() }
+        perform("Preparando…", log: "Preparar todos los cambios") { try await $0.stageAll() }
     }
 
     func unstage(_ files: [GitFileChange]) {
         let hasHead = status.head != nil
         // En un renombrado también el origen: si no, su borrado queda preparado.
         let paths = files.flatMap { [$0.path] + ($0.originalPath.map { [$0] } ?? []) }
-        perform("Quitando…") { try await $0.unstage(paths, hasHead: hasHead) }
+        perform("Quitando…", log: "Quitar de preparados \(Self.describe(files))") { try await $0.unstage(paths, hasHead: hasHead) }
     }
 
     func discard(_ files: [GitFileChange]) {
@@ -206,7 +206,7 @@ final class GitPanelModel: ObservableObject {
                 : " \(untracked.count) archivo(s) no rastreado(s) se borrarán."
         }
         guard confirm("¿Descartar cambios de \(names)?", detail: detail, action: "Descartar") else { return }
-        perform("Descartando…") {
+        perform("Descartando…", log: "Descartar cambios de \(names)") {
             try await $0.discard(tracked: tracked.map(\.path), untracked: untracked.map(\.path))
         }
     }
@@ -225,7 +225,7 @@ final class GitPanelModel: ObservableObject {
             guard confirm("No hay cambios preparados", detail: "¿Preparar todos los cambios y confirmarlos?",
                           action: "Preparar y confirmar") else { return }
         }
-        perform("Confirmando…") { repository in
+        perform("Confirmando…", log: "Commit «\(Self.firstLine(text))»") { repository in
             if stageEverything { try await repository.stageAll() }
             try await repository.commit(message: text)
         } then: { [weak self] in
@@ -233,12 +233,12 @@ final class GitPanelModel: ObservableObject {
         }
     }
 
-    func fetch() { perform("Obteniendo…", network: true) { try await $0.fetch() } }
-    func pull() { perform("Trayendo…", network: true) { try await $0.pull() } }
+    func fetch() { perform("Obteniendo…", log: "Fetch", network: true) { try await $0.fetch() } }
+    func pull() { perform("Trayendo…", log: "Pull", network: true) { try await $0.pull() } }
 
     func push() {
         let setUpstream = status.upstream == nil
-        perform("Enviando…", network: true) { try await $0.push(setUpstream: setUpstream) }
+        perform("Enviando…", log: "Push", network: true) { try await $0.push(setUpstream: setUpstream) }
     }
 
     func copy(_ text: String, notice: String) {
@@ -277,22 +277,36 @@ final class GitPanelModel: ObservableObject {
 
     // MARK: Privado
 
-    private func perform(_ label: String, network: Bool = false,
+    /// `log` va al registro de actividad con la carpeta del repo (nunca el diff ni el contenido).
+    private func perform(_ label: String, log: String, network: Bool = false,
                          _ operation: @escaping @Sendable (GitRepository) async throws -> Void,
                          then success: (@MainActor () -> Void)? = nil) {
         guard busy == nil, let repository else { return }
         busy = label
         actionError = nil
+        let subject = (runner as? RemoteGitRunner)?.alias ?? "este Mac"
         Task {
             do {
                 try await operation(repository)
                 success?()
+                LogService.record(.git, .info, subject: subject, log, detail: repository.root)
             } catch {
                 actionError = Self.describe(error, network: network)
+                LogService.record(.git, .error, subject: subject, "Falló: \(log)",
+                                  detail: repository.root + "\n" + (actionError ?? ""))
             }
             busy = nil
             refresh(quiet: true)
         }
+    }
+
+    private static func describe(_ files: [GitFileChange]) -> String {
+        files.count == 1 ? "«\(files[0].name)»" : "\(files.count) archivos"
+    }
+
+    private static func firstLine(_ text: String) -> String {
+        // Solo el título y recortado: el mensaje es texto libre del usuario.
+        String((text.split(separator: "\n", omittingEmptySubsequences: true).first ?? "").prefix(100))
     }
 
     private func confirm(_ title: String, detail: String, action: String) -> Bool {

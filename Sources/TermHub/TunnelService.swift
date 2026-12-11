@@ -6,7 +6,9 @@ import TermHubCore
 @MainActor
 final class TunnelService: ObservableObject {
     @Published private(set) var forwards: [PortForward] = []
-    @Published private(set) var states: [UUID: TunnelSupervisor.State] = [:]
+    @Published private(set) var states: [UUID: TunnelSupervisor.State] = [:] {
+        didSet { logChanges(from: oldValue) }
+    }
 
     private let catalog: HostCatalog
     private var supervisors: [UUID: TunnelSupervisor] = [:]
@@ -21,6 +23,35 @@ final class TunnelService: ObservableObject {
     }
 
     func state(of id: UUID) -> TunnelSupervisor.State { states[id] ?? .stopped }
+
+    /// Solo los cambios de tipo de estado (no cada reintento ni la hora de `running`).
+    private func logChanges(from old: [UUID: TunnelSupervisor.State]) {
+        for id in Set(old.keys).union(states.keys) {
+            let before = old[id] ?? .stopped, after = states[id] ?? .stopped
+            guard Self.kind(before) != Self.kind(after) || (after != before && Self.kind(after) == "failed") else { continue }
+            let forward = forwards.first { $0.id == id }
+            let subject = forward.map { "\($0.name.isEmpty ? $0.hostAlias : $0.name) (\($0.hostAlias))" }
+            switch after {
+            case .running: LogService.record(.tunnel, .info, subject: subject, "Túnel activo")
+            case .reconnecting(let attempt, _, let lastError):
+                LogService.record(.tunnel, .warning, subject: subject, "Túnel caído, reconectando (intento \(attempt))",
+                                  detail: lastError)
+            case .failed(let reason): LogService.record(.tunnel, .error, subject: subject, "Túnel detenido por un error", detail: reason)
+            case .stopped where before.isActive: LogService.record(.tunnel, .info, subject: subject, "Túnel detenido")
+            case .stopped, .starting: break
+            }
+        }
+    }
+
+    private static func kind(_ state: TunnelSupervisor.State) -> String {
+        switch state {
+        case .stopped: "stopped"
+        case .starting: "starting"
+        case .running: "running"
+        case .reconnecting: "reconnecting"
+        case .failed: "failed"
+        }
+    }
 
     var activeCount: Int { states.values.filter(\.isActive).count }
 

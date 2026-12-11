@@ -117,7 +117,12 @@ final class AgentService: ObservableObject {
             bound: request.boundForAuthentication, forwarded: request.forwarded,
             executableAtConnect: request.peerExecutable, executableNow: SSHAgentServer.executablePath(request.peerPID))
         let client = remember ? request.peerExecutable : nil
-        if let client, approvals.isApproved(fingerprint: fingerprint, client: client) { return true }
+        let process = Self.processDescription(request.peerPID)
+        let detail = "\(process)\n\(fingerprint)" + (request.forwarded ? "\nReenviada desde un servidor (ssh -A)." : "")
+        if let client, approvals.isApproved(fingerprint: fingerprint, client: client) {
+            LogService.record(.agent, .info, subject: request.key.name, "Firma aprobada (aprobación recordada)", detail: detail)
+            return true
+        }
 
         let alert = NSAlert()
         alert.messageText = "¿Usar la llave «\(request.key.name)»?"
@@ -146,13 +151,23 @@ final class AgentService: ObservableObject {
         alert.accessoryView = row
 
         NSApp.activate()
-        guard alert.runModal() == .alertSecondButtonReturn, Date() < deadline else { return false }
+        guard alert.runModal() == .alertSecondButtonReturn else {
+            LogService.record(.agent, .warning, subject: request.key.name, "Firma rechazada", detail: detail)
+            return false
+        }
+        guard Date() < deadline else {
+            LogService.record(.agent, .warning, subject: request.key.name, "Firma vencida: se aprobó tarde", detail: detail)
+            return false
+        }
+        var message = "Firma aprobada"
         if let client {
             let duration = durations[max(popup.indexOfSelectedItem, 0)]
             UserDefaults.standard.set(duration.rawValue, forKey: Self.durationDefaultsKey)
             approvals.approve(fingerprint: fingerprint, client: client, for: duration)
             refreshApprovalsCount()
+            if duration != .once { message += " y recordada (\(duration.title.lowercased()))" }
         }
+        LogService.record(.agent, .info, subject: request.key.name, message, detail: detail)
         return true
     }
 

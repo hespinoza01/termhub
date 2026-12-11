@@ -170,7 +170,8 @@ final class DirectoryPaneModel: ObservableObject {
             operationError = "Nombre inválido: sin / ni caracteres de control."
             return
         }
-        await perform { try await fileSystem.makeDirectory(FilePaths.join(self.directory, name)) }
+        let path = FilePaths.join(directory, name)
+        await perform("Crear carpeta «\(name)»", detail: path) { try await fileSystem.makeDirectory(path) }
     }
 
     func rename(_ entry: FileEntry, to name: String) async {
@@ -179,7 +180,9 @@ final class DirectoryPaneModel: ObservableObject {
             return
         }
         guard name != entry.name else { return }
-        await perform { try await fileSystem.rename(entry.path, to: FilePaths.join(FilePaths.parent(entry.path), name)) }
+        await perform("Renombrar «\(entry.name)» a «\(name)»", detail: entry.path) {
+            try await fileSystem.rename(entry.path, to: FilePaths.join(FilePaths.parent(entry.path), name))
+        }
     }
 
     /// Las carpetas se borran con todo su contenido (la vista ya pidió confirmación).
@@ -191,7 +194,8 @@ final class DirectoryPaneModel: ObservableObject {
             operationError = "TermHub no borra /, tu carpeta home ni las que la contienen."
             return
         }
-        await perform {
+        let names = targets.count == 1 ? "«\(targets[0].name)»" : "\(targets.count) elementos"
+        await perform("Borrar \(names)", detail: targets.map(\.path).joined(separator: "\n")) {
             for entry in targets {
                 try await fileSystem.delete(entry.path, recursive: entry.kind == .directory && !entry.isSymlink)
             }
@@ -201,12 +205,17 @@ final class DirectoryPaneModel: ObservableObject {
 
     // MARK: Privado
 
-    private func perform(_ operation: @escaping () async throws -> Void) async {
+    /// `action` y `detail` (rutas) van al registro de actividad, nunca el contenido.
+    private func perform(_ action: String, detail: String, _ operation: @escaping () async throws -> Void) async {
+        let subject = LogService.subject(of: fileSystem)
         do {
             try await operation()
             operationError = nil
+            LogService.record(.files, .info, subject: subject, action, detail: detail)
         } catch {
             operationError = (error as? FileSystemError)?.message ?? error.localizedDescription
+            LogService.record(.files, .error, subject: subject, "No se pudo: \(action)",
+                              detail: detail + "\n" + (operationError ?? ""))
         }
         refresh()
     }

@@ -511,6 +511,35 @@ extension SFTPIntegrationTests {
         #expect(queue.jobs.allSatisfy { $0.state == .skipped })
     }
 
+    /// `onCompleted` avisa cada estado final exactamente una vez, también lo cancelado en la cola.
+    @Test func completedFiresOncePerFinalState() async {
+        let fake = Fake(existing: ["/srv/dup"])
+        let queue = TransferQueue(operations: .init(
+            exists: { _, path in fake.exists(path) },
+            transfer: { job, destination, replace, _ in
+                if job.name == "bad" { throw FileSystemError.failed("sin permiso") }
+                try await Task.sleep(for: .milliseconds(job.name == "slow" ? 2_000 : 30))
+                fake.end(destination, replace: replace)
+            }), maxConcurrent: 1)
+        queue.resolver = { _ in ConflictDecision(choice: .skip, applyToAll: false) }
+        var completed: [String: [TransferJob.State]] = [:]
+        queue.onCompleted = { job, _ in completed[job.name, default: []].append(job.state) }
+        let jobs = ["ok", "dup", "bad", "slow", "queued"].map(job)
+        queue.enqueue(jobs)
+        queue.cancel(jobs[4].id)
+        for _ in 0..<200 {
+            if case .running = queue.jobs[3].state { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        queue.cancel(jobs[3].id)
+        await waitIdle(queue)
+        #expect(completed["ok"] == [.done])
+        #expect(completed["dup"] == [.skipped])
+        #expect(completed["bad"] == [.failed("sin permiso")])
+        #expect(completed["slow"] == [.cancelled])
+        #expect(completed["queued"] == [.cancelled])
+    }
+
     @Test func numberedNames() {
         #expect(TransferQueue.numberedName("foto.jpg", 2, isDirectory: false) == "foto (2).jpg")
         #expect(TransferQueue.numberedName("archivo.tar.gz", 3, isDirectory: false) == "archivo.tar (3).gz")

@@ -98,6 +98,19 @@ CREATE TABLE s3_account (
     deleted_at    TEXT
 );
 
+-- v7: registro de actividad (sección Logs). Nunca secretos ni contenido de archivos.
+CREATE TABLE activity_log (
+    id       INTEGER PRIMARY KEY,
+    at       TEXT NOT NULL,                 -- ISO-8601 UTC con fracción
+    category TEXT NOT NULL CHECK (category IN ('connection', 'transfer', 'tunnel', 'agent', 'files', 'git')),
+    level    TEXT NOT NULL CHECK (level IN ('info', 'warning', 'error')),
+    subject  TEXT,                          -- host, cuenta o túnel (hasta 255)
+    message  TEXT NOT NULL,                 -- una línea (hasta 1000)
+    detail   TEXT                           -- error, ruta o comando (hasta 8000)
+);
+CREATE INDEX activity_log_at ON activity_log(at);
+CREATE INDEX activity_log_category_at ON activity_log(category, at);
+
 -- Clave/valor interno (p. ej. `legacy_import` = fecha de la migración desde library.json).
 CREATE TABLE app_meta (
     key   TEXT PRIMARY KEY NOT NULL,
@@ -118,6 +131,7 @@ Las migraciones las aplica GRDB y quedan registradas en su tabla `grdb_migration
 | `v4` | Tabla `port_forward` (túneles). Solo agrega una tabla; un build anterior la ignora. |
 | `v5` | Tabla `s3_account` (cuentas S3 / R2 / Spaces). Solo agrega una tabla; un build anterior la ignora. |
 | `v6` | `s3_account.public_url` (solo `ADD COLUMN` que acepta NULL; un build v5 la ignora). |
+| `v7` | Tabla `activity_log` (sección Logs). Solo agrega una tabla; un build anterior la ignora. |
 
 Otro cliente puede leer esa tabla para saber la versión del esquema; no debe modificarla.
 
@@ -155,3 +169,6 @@ columnas agregadas tienen default, pero al exportar `termhub.conf` omite lo que 
   espacios ni caracteres de control).
 - El secret de una cuenta S3 nunca va a esta BD: vive en el Keychain (servicio `TermHub S3`,
   cuenta = `id`). Al borrar la cuenta (borrado lógico) se borra también ese ítem.
+- `activity_log`: nunca guardar secretos (contraseñas, llaves, tokens, URL firmadas) ni
+  contenido de archivos; sí rutas, hosts y mensajes de error. Retención: la app borra lo de
+  más de 30 días y deja a lo más las 20 000 filas más nuevas (al abrir y cada hora).

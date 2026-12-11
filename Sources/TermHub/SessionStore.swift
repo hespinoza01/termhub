@@ -17,12 +17,18 @@ final class TerminalSession: Identifiable {
     /// Token del envoltorio de ssh (`SSHHost.pausingOnConnectionFailure`) para pedir el cierre.
     let closeToken: String
 
-    /// Llama `action` cuando el envoltorio avisa que ssh terminó bien (`exit`).
-    func onWrappedCommandExit(_ action: @escaping () -> Void) {
+    /// El envoltorio ya avisó la salida de ssh (y se registró): al cerrar no se repite.
+    var didReportExit = false
+
+    /// Llama `action` con el código de salida cuando el envoltorio avisa que ssh terminó.
+    func onWrappedCommandExit(_ action: @escaping (Int32) -> Void) {
         let token = closeToken
         closeRequest = terminal.$lastDesktopNotificationBody.combineLatest(terminal.$lastDesktopNotificationTitle)
-            .first { body, title in title == SSHHost.closeNotificationTitle && body == token }
-            .sink { _ in action() }
+            .compactMap { body, title in
+                title == SSHHost.closeNotificationTitle ? body.flatMap { SSHHost.exitCode(fromCloseNotification: $0, token: token) } : nil
+            }
+            .first()
+            .sink { action($0) }
     }
 
     /// `fileSystem`: el del explorador; local si `command` es nil.
@@ -141,6 +147,8 @@ final class SessionStore: ObservableObject {
     let sftp = SFTPService()
     /// Cuentas S3 / R2 / Spaces.
     let s3: S3Service
+    /// Registro de actividad (sección Logs).
+    let logs: LogService
     private var didStartTunnels = false
     private var reloadGeneration = 0
     private var didOpenStartupTerminal = false
@@ -152,6 +160,7 @@ final class SessionStore: ObservableObject {
             openDatabase: { try TermHubDatabase.open(at: support.appendingPathComponent("termhub.sqlite")) },
             libraryURL: support.appendingPathComponent("library.json"),
             sshDirectory: sshDirectory)
+        logs = LogService(log: catalog.activityLog)
         tunnels = TunnelService(catalog: catalog)
         s3 = S3Service(catalog: catalog)
         tunnels.knownAliases = { [unowned self] in Set(hosts.map(\.alias)) }
@@ -412,9 +421,19 @@ final class SessionStore: ObservableObject {
             // Diferido: `close` puede abrir un alert modal y no debe correr dentro del callback de Ghostty.
             DispatchQueue.main.async { self?.close(id) }
         }
-        session.onWrappedCommandExit { [weak self] in
-            DispatchQueue.main.async { self?.close(id) }
+        session.onWrappedCommandExit { [weak self, weak session] code in
+            DispatchQueue.main.async {
+                session?.didReportExit = true
+                switch code {
+                case 0: self?.logs.record(.connection, .info, subject: title, "Sesión cerrada (ssh terminó con código 0)")
+                case 255: self?.logs.record(.connection, .error, subject: title,
+                                            "La conexión falló o se cortó (ssh terminó con código 255)")
+                default: self?.logs.record(.connection, .warning, subject: title, "ssh terminó con código \(code)")
+                }
+                self?.close(id)
+            }
         }
+        if command != nil { logs.record(.connection, .info, subject: title, "Sesión abierta") }
         // Panel de archivos de una pestaña remota: sube y baja por su propia conexión.
         if let remote = fileSystem as? RemoteFileSystem {
             sftp.register(tab: id, fileSystem: remote)
@@ -435,6 +454,9 @@ final class SessionStore: ObservableObject {
         let ids = sessions.map(\.id)
         let current: UUID? = if case let .session(selected) = selectedTab { selected } else { nil }
         let next = selectionAfterClosing(id, in: ids, selected: current)
+        if let session = sessions.first(where: { $0.id == id }), !session.isLocal, !session.didReportExit {
+            logs.record(.connection, .info, subject: session.title, "Pestaña cerrada")
+        }
         sessions.removeAll { $0.id == id }
         sftp.unregister(tab: id)
         if current == id { selectedTab = next.map(AppTab.session) ?? .hosts }

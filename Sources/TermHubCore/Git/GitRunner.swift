@@ -88,6 +88,9 @@ public struct RemoteGitRunner: GitRunner {
         self.fileSystem = fileSystem
     }
 
+    /// Host del repo (para la UI y el registro de actividad).
+    public var alias: String { fileSystem.alias }
+
     public var isRemote: Bool { true }
 
     /// `cd` + `git` con cada argumento entre comillas simples. Argumentos con caracteres de
