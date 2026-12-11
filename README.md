@@ -33,3 +33,7 @@ Requiere macOS 14+ y Xcode 26+ (Swift 6.2).
 5. Explorador S3 / R2 / DO Spaces.
 6. Sincronización cifrada: archivo local, S3, Vaultwarden, OneDrive, Google Drive.
 7. Revisión de seguridad, firma y notarización.
+
+## Licencia
+
+MIT. Ver [LICENSE](LICENSE). Las dependencias conservan sus propias licencias.

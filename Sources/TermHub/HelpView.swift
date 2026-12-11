@@ -32,7 +32,7 @@ struct HelpView: View {
                 header
                 links
                 shortcutsCard
-                Text("© \(String(AppInfo.currentYear)) \(AppInfo.authorHandle)")
+                Text("© \(String(AppInfo.currentYear)) \(AppInfo.authorHandle). Código abierto bajo licencia MIT.")
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
             }
