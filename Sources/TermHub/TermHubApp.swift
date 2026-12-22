@@ -33,6 +33,9 @@ struct TermHubApp: App {
                     .keyboardShortcut("t", modifiers: .command)
                 Button("Nueva terminal local") { store.newLocalTab() }
                     .keyboardShortcut("t", modifiers: [.command, .shift])
+                Button("Claude Code en el servidor") { store.openClaude() }
+                    .keyboardShortcut("c", modifiers: [.command, .option])
+                Button("Ajustes de Claude Code…") { store.isClaudeSettingsOpen = true }
             }
             CommandGroup(replacing: .saveItem) {
                 Button("Guardar archivo") { store.currentSession?.explorer.editor.save() }

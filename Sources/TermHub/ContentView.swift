@@ -31,6 +31,7 @@ struct ContentView: View {
         }
         // Conflictos de transferencias: desde la sección SFTP o desde el panel de una pestaña.
         .modifier(ConflictPresenter(sftp: store.sftp))
+        .sheet(isPresented: $store.isClaudeSettingsOpen) { ClaudeSettingsView() }
         .alert("TermHub", isPresented: Binding(
             get: { store.lastError != nil },
             set: { if !$0 { store.lastError = nil } }

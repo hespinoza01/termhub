@@ -74,6 +74,14 @@ struct NewTabView: View {
             Text(sections.first?.title ?? (needle.isEmpty ? "Hosts" : "Resultados"))
                 .font(.headline)
             Spacer()
+            Button { store.openClaude() } label: {
+                Label("Claude Code", systemImage: "sparkles")
+            }
+            .help("Abrir Claude Code en el servidor configurado (⌥⌘C)")
+            Button { store.isClaudeSettingsOpen = true } label: {
+                Image(systemName: "gearshape")
+            }
+            .help("Servidor y conexión de Claude Code")
             Button { store.newLocalTab() } label: {
                 Label("Terminal local", systemImage: "terminal")
             }
