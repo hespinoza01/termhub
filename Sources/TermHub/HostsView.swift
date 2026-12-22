@@ -81,6 +81,10 @@ struct HostsView: View {
             Button { pendingGroupAlias = nil; creatingGroup = true } label: {
                 Label("Nuevo grupo", systemImage: "folder.badge.plus")
             }
+            Button { store.openClaude() } label: { Label("Claude Code", systemImage: "sparkles") }
+                .help("Abrir Claude Code en el servidor configurado (⌥⌘C)")
+            Button { store.isClaudeSettingsOpen = true } label: { Image(systemName: "gearshape") }
+                .help("Servidor y conexión de Claude Code")
             Spacer()
             Button { store.reloadHosts() } label: { Image(systemName: "arrow.clockwise") }
                 .help("Recargar ~/.ssh/config")
