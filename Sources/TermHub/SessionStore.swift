@@ -61,7 +61,7 @@ private extension TerminalConfiguration {
     /// `quit` de Ghostty, que aquí no hace nada: debe llegar a Salir de la app.
     func unbindingAppShortcuts() -> TerminalConfiguration {
         var keys = ["super+t", "super+w", "super+b", "super+alt+w", "super+shift+[", "super+shift+]",
-                    "ctrl+tab", "ctrl+shift+tab", "super+q"]
+                    "ctrl+tab", "ctrl+shift+tab", "super+q", "super+alt+c"]
         keys += (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
         return keys.reduce(self) { $0.custom("keybind", "\($1)=unbind") }
     }
@@ -117,6 +117,13 @@ final class SessionStore: ObservableObject {
     /// Se incrementa para pedir foco en la barra de búsqueda (Cmd+T / botón +).
     @Published private(set) var searchFocusRequest = 0
     @Published var lastError: String?
+    /// A qué servidor y cómo se conecta la pestaña «Claude Code» (se guarda en UserDefaults).
+    @Published private(set) var claudeConfig = ClaudeRemoteConfig.load()
+    /// Hoja de ajustes de Claude Code abierta.
+    @Published var isClaudeSettingsOpen = false
+    /// Por qué se abrieron los ajustes (host borrado, mosh ausente…): se muestra dentro de la hoja,
+    /// porque un alert de la ventana quedaría detrás de ella.
+    @Published var claudeError: String?
     /// Panel de archivos a la izquierda de cada terminal (Cmd+B). Oculto al abrir la app:
     /// solo aparece cuando se pide.
     @Published var isExplorerVisible = false
@@ -551,6 +558,43 @@ final class SessionStore: ObservableObject {
     func newLocalTab() {
         if selectedTab == .launcher { isLauncherOpen = false }
         start(title: "Local", command: nil)
+    }
+
+    func saveClaudeConfig(_ config: ClaudeRemoteConfig) {
+        claudeConfig = config
+        config.save()
+    }
+
+    /// Claude Code corriendo en el servidor configurado, dentro de tmux (mosh o ssh). Sin
+    /// servidor elegido, o si el alias ya no existe, abre los ajustes en vez de fallar.
+    func openClaude() {
+        let config = claudeConfig
+        guard !config.hostAlias.isEmpty else {
+            claudeError = nil
+            isClaudeSettingsOpen = true
+            return
+        }
+        guard let host = hosts.first(where: { $0.alias == config.hostAlias }) else {
+            claudeError = ClaudeRemoteCommand.BuildError.hostMismatch.localizedDescription
+            isClaudeSettingsOpen = true
+            return
+        }
+        do {
+            let mosh = ClaudeRemoteCommand.locateMosh(custom: config.moshPath)
+            // El ControlMaster (panel de archivos) solo lo usa ssh.
+            let controlPath = try ClaudeRemoteCommand.resolvedTransport(config, mosh: mosh) == .ssh ? newControlPath() : nil
+            let built = try ClaudeRemoteCommand.command(config: config, host: host, mosh: mosh, controlPath: controlPath)
+            if selectedTab == .launcher { isLauncherOpen = false }
+            // El panel de archivos solo existe con ssh: mosh no abre el ControlMaster que usa.
+            let fileSystem = built.transport == .ssh
+                ? controlPath.map { RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache) }
+                : nil
+            start(title: "Claude · \(host.alias)", command: ClaudeRemoteCommand.pausingOnFailure(built.command),
+                  fileSystem: fileSystem, envVars: askpassEnvironment(for: host))
+        } catch {
+            claudeError = error.localizedDescription
+            isClaudeSettingsOpen = true
+        }
     }
 
     /// Desde la pestaña nueva: la reemplaza por la sesión del host.
