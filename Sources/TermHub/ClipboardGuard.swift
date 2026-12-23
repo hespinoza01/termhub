@@ -1,6 +1,19 @@
 import AppKit
 import GhosttyTerminal
 
+/// Servidores cuyas sesiones de Claude pueden escribir el portapapeles sin preguntar.
+/// La lectura (OSC 52) siempre pregunta.
+enum ClipboardTrust {
+    private static let key = "clipboardTrustedHosts"
+    private static var hosts: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
+
+    static func isTrusted(_ host: String) -> Bool { hosts.contains(host) }
+
+    static func set(_ trusted: Bool, for host: String) {
+        UserDefaults.standard.set(hosts.filter { $0 != host } + (trusted ? [host] : []), forKey: key)
+    }
+}
+
 /// Decide lo que Ghostty no decide solo sobre el portapapeles de una pestaña: un
 /// programa que lo lee o escribe por OSC 52 (`clipboard-write = ask`) y un pegado
 /// que la protección de pegado marcó como peligroso. Sin esto, la librería aprueba
@@ -10,6 +23,8 @@ final class ClipboardGuard {
     private let tabTitle: String
     /// "Permitir siempre en esta pestaña" para OSC 52 (p. ej. copiar desde vim/tmux remoto).
     private var allowsWrites = false
+    /// En las pestañas de Claude, el alias del servidor: «Permitir siempre» se recuerda para él.
+    var trustedHost: String?
     /// Un alert a la vez: el runloop modal sigue atendiendo la terminal, y una salida
     /// que repite OSC 52 apilaría alerts. Lo que llegue mientras tanto se rechaza.
     private var isAsking = false
@@ -19,7 +34,7 @@ final class ClipboardGuard {
     }
 
     func handle(_ request: TerminalClipboardConfirmationRequest) {
-        if request.kind == .osc52Write, allowsWrites {
+        if request.kind == .osc52Write, allowsWrites || trustedHost.map(ClipboardTrust.isTrusted) == true {
             request.respond(allow: true)
             return
         }
@@ -46,7 +61,8 @@ final class ClipboardGuard {
             alert.informativeText = "Lo pidió la salida de la terminal (OSC 52), por ejemplo un vim o tmux remoto."
             alert.addButton(withTitle: "Rechazar")
             alert.addButton(withTitle: "Permitir")
-            alert.addButton(withTitle: "Permitir siempre en esta pestaña")
+            alert.addButton(withTitle: trustedHost.map { "Permitir siempre en Claude Code (\($0))" }
+                ?? "Permitir siempre en esta pestaña")
         case .osc52Read:
             alert.messageText = "Un programa en \(tabTitle) quiere leer tu portapapeles"
             alert.informativeText = "Lo pidió la salida de la terminal (OSC 52). Recibiría este contenido:"
@@ -56,7 +72,10 @@ final class ClipboardGuard {
         alert.accessoryView = preview(request.contents)
         let response = alert.runModal()
         isAsking = false
-        if response == .alertThirdButtonReturn { allowsWrites = true }
+        if response == .alertThirdButtonReturn {
+            allowsWrites = true
+            if let trustedHost { ClipboardTrust.set(true, for: trustedHost) }
+        }
         request.respond(allow: response != .alertFirstButtonReturn)
     }
 

@@ -7,6 +7,7 @@ struct ClaudeSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: SessionStore
     @State private var draft = ClaudeRemoteConfig()
+    @State private var copiesWithoutAsking = false
 
     private var aliases: [String] { store.hosts.map(\.alias) }
 
@@ -38,6 +39,13 @@ struct ClaudeSettingsView: View {
                     Text("En el servidor")
                 } footer: {
                     Text("Cada directorio tiene su propia sesión tmux: al volver a abrirlo se engancha a la que ya estaba, aunque hayas cerrado TermHub o se haya cortado la red.")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Section {
+                    Toggle("Copiar al portapapeles sin preguntar", isOn: $copiesWithoutAsking)
+                        .disabled(draft.hostAlias.isEmpty)
+                } footer: {
+                    Text("Todo lo que corra en las sesiones de Claude de este servidor podrá reemplazar tu portapapeles sin aviso. Leerlo sigue pidiendo permiso.")
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Section {
@@ -73,12 +81,17 @@ struct ClaudeSettingsView: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onAppear { draft = store.claudeConfig }
+        .onAppear {
+            draft = store.claudeConfig
+            copiesWithoutAsking = ClipboardTrust.isTrusted(draft.hostAlias)
+        }
+        .onChange(of: draft.hostAlias) { _, host in copiesWithoutAsking = ClipboardTrust.isTrusted(host) }
         .onDisappear { store.claudeError = nil }
     }
 
     private func save() {
         store.saveClaudeConfig(draft)
+        ClipboardTrust.set(copiesWithoutAsking, for: draft.hostAlias)
         dismiss()
     }
 

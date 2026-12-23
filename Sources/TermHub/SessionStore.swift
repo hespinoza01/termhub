@@ -17,7 +17,7 @@ final class TerminalSession: Identifiable {
     let terminal: TerminalViewState
     let isLocal: Bool
     let explorer: FileExplorerModel
-    private let clipboardGuard: ClipboardGuard
+    let clipboardGuard: ClipboardGuard
     private var closeRequest: AnyCancellable?
     /// Token del envoltorio de ssh (`SSHHost.pausingOnConnectionFailure`) para pedir el cierre.
     let closeToken: String
@@ -625,6 +625,7 @@ final class SessionStore: ObservableObject {
             if let opened = sessions.last {
                 objectWillChange.send()
                 opened.styleKey = styleKey
+                opened.clipboardGuard.trustedHost = host.alias
                 opened.style = tabStyles[styleKey] ?? TabStyle()
             }
             return true
