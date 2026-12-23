@@ -9,6 +9,11 @@ import TermHubCore
 final class TerminalSession: Identifiable {
     let id = UUID()
     let title: String
+    /// Nombre y color elegidos por el usuario.
+    var style = TabStyle()
+    /// Identidad estable (sesiones de Claude) para recordar el estilo entre aperturas.
+    var styleKey: String?
+    var displayTitle: String { style.title ?? title }
     let terminal: TerminalViewState
     let isLocal: Bool
     let explorer: FileExplorerModel
@@ -76,6 +81,7 @@ enum AppTab: Hashable {
 
 enum HomeSection: String, CaseIterable, Identifiable {
     case hosts = "Hosts"
+    case claude = "Claude Code"
     case keychain = "Llavero"
     case portForwarding = "Port Forwarding"
     case sftp = "SFTP"
@@ -89,6 +95,7 @@ enum HomeSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .hosts: "server.rack"
+        case .claude: "sparkles"
         case .keychain: "key.horizontal"
         case .portForwarding: "arrow.left.arrow.right"
         case .sftp: "folder"
@@ -119,6 +126,14 @@ final class SessionStore: ObservableObject {
     @Published var lastError: String?
     /// A qué servidor y cómo se conecta la pestaña «Claude Code» (se guarda en UserDefaults).
     @Published private(set) var claudeConfig = ClaudeRemoteConfig.load()
+    /// Proyectos de la sección «Claude Code».
+    @Published var claudeProjects = ClaudeProject.load() {
+        didSet { ClaudeProject.save(claudeProjects) }
+    }
+    /// Nombre y color recordados de las pestañas de Claude.
+    @Published var tabStyles = TabStyle.load() {
+        didSet { TabStyle.save(tabStyles) }
+    }
     /// Hoja de ajustes de Claude Code abierta.
     @Published var isClaudeSettingsOpen = false
     /// Por qué se abrieron los ajustes (host borrado, mosh ausente…): se muestra dentro de la hoja,
@@ -476,7 +491,7 @@ final class SessionStore: ObservableObject {
     func close(_ id: UUID) {
         // El botón ✕, Cmd+W y el fin del proceso pasan por aquí: no perder ediciones sin avisar.
         if let session = sessions.first(where: { $0.id == id }),
-           !session.explorer.editor.confirmDiscard(action: "cerrar la pestaña \(session.title)") { return }
+           !session.explorer.editor.confirmDiscard(action: "cerrar la pestaña \(session.displayTitle)") { return }
         let ids = sessions.map(\.id)
         let current: UUID? = if case let .session(selected) = selectedTab { selected } else { nil }
         let next = selectionAfterClosing(id, in: ids, selected: current)
@@ -568,32 +583,55 @@ final class SessionStore: ObservableObject {
     /// Claude Code corriendo en el servidor configurado, dentro de tmux (mosh o ssh). Sin
     /// servidor elegido, o si el alias ya no existe, abre los ajustes en vez de fallar.
     func openClaude() {
-        let config = claudeConfig
+        if let project = claudeProjects.first(where: { $0.clashesWithGeneralSession(claudeConfig) }) {
+            lastError = "El proyecto «\(project.name)» ya usa la sesión tmux \(claudeConfig.effectiveSessionName) en otra carpeta."
+            return
+        }
+        startClaude(claudeConfig, session: claudeConfig.effectiveSessionName, title: nil)
+    }
+
+    /// `title` nil: «Claude · host».
+    @discardableResult
+    func startClaude(_ config: ClaudeRemoteConfig, session: String, title: String?) -> Bool {
+        let styleKey = claudeStyleKey(session)
+        if let open = sessions.first(where: { $0.styleKey == styleKey }) {
+            if selectedTab == .launcher { isLauncherOpen = false }
+            selectedTab = .session(open.id)
+            return true
+        }
         guard !config.hostAlias.isEmpty else {
             claudeError = nil
             isClaudeSettingsOpen = true
-            return
+            return false
         }
         guard let host = hosts.first(where: { $0.alias == config.hostAlias }) else {
             claudeError = ClaudeRemoteCommand.BuildError.hostMismatch.localizedDescription
             isClaudeSettingsOpen = true
-            return
+            return false
         }
         do {
             let mosh = ClaudeRemoteCommand.locateMosh(custom: config.moshPath)
             // El ControlMaster (panel de archivos) solo lo usa ssh.
             let controlPath = try ClaudeRemoteCommand.resolvedTransport(config, mosh: mosh) == .ssh ? newControlPath() : nil
-            let built = try ClaudeRemoteCommand.command(config: config, host: host, mosh: mosh, controlPath: controlPath)
+            let built = try ClaudeRemoteCommand.command(config: config, host: host, mosh: mosh, controlPath: controlPath,
+                                                        session: session)
             if selectedTab == .launcher { isLauncherOpen = false }
             // El panel de archivos solo existe con ssh: mosh no abre el ControlMaster que usa.
             let fileSystem = built.transport == .ssh
                 ? controlPath.map { RemoteFileSystem(alias: host.alias, controlPath: $0, cacheDirectory: Self.remoteCache) }
                 : nil
-            start(title: "Claude · \(host.alias)", command: ClaudeRemoteCommand.pausingOnFailure(built.command),
+            start(title: title ?? "Claude · \(host.alias)", command: ClaudeRemoteCommand.pausingOnFailure(built.command),
                   fileSystem: fileSystem, envVars: askpassEnvironment(for: host))
+            if let opened = sessions.last {
+                objectWillChange.send()
+                opened.styleKey = styleKey
+                opened.style = tabStyles[styleKey] ?? TabStyle()
+            }
+            return true
         } catch {
             claudeError = error.localizedDescription
             isClaudeSettingsOpen = true
+            return false
         }
     }
 

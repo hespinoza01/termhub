@@ -12,6 +12,8 @@ struct HomeView: View {
                 switch store.section {
                 case .hosts:
                     HostsView()
+                case .claude:
+                    ClaudeProjectsView()
                 case .knownHosts:
                     KnownHostsView()
                 case .keychain:

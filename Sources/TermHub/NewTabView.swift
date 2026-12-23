@@ -131,7 +131,7 @@ struct NewTabView: View {
                     Image(systemName: "terminal")
                         .frame(width: 27, height: 27)
                         .background(Theme.tabSelected, in: RoundedRectangle(cornerRadius: 6))
-                    Text(store.sessions.first { $0.id == id }?.title ?? "")
+                    Text(store.sessions.first { $0.id == id }?.displayTitle ?? "")
                     Spacer()
                     Text("Pestaña abierta").foregroundStyle(Theme.secondaryText)
                 case .host(let alias):
@@ -162,7 +162,7 @@ struct NewTabView: View {
             return [Section(title: recent.isEmpty ? "Hosts" : "Conexiones recientes", items: recent),
                     Section(title: "Todos los hosts", items: rest)].filter { !$0.items.isEmpty }
         }
-        let tabs = store.sessions.filter { matches($0.title) }.map { Item.tab($0.id) }
+        let tabs = store.sessions.filter { matches($0.displayTitle) }.map { Item.tab($0.id) }
         let hosts = store.hosts.filter { host in
             [host.alias, host.hostName, host.user, groupName(host.alias)].contains { $0.map(matches) ?? false }
         }

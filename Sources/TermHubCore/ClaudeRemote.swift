@@ -100,7 +100,15 @@ public struct ClaudeRemoteConfig: Codable, Equatable, Sendable {
     }
 
     static func isValidSessionName(_ value: String) -> Bool {
-        !value.isEmpty && value.count <= 32 && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_-".contains($0)) }
+        !value.isEmpty && value.count <= 32 && value.allSatisfy(isSessionCharacter)
+    }
+
+    private static func isSessionCharacter(_ c: Character) -> Bool {
+        c.isASCII && (c.isLetter || c.isNumber || "_-".contains(c))
+    }
+
+    static func isSafeSessionName(_ value: String) -> Bool {
+        !value.isEmpty && value.allSatisfy(isSessionCharacter)
     }
 
     static func isValidPorts(_ value: String) -> Bool {
@@ -197,8 +205,8 @@ public enum ClaudeRemoteCommand {
     /// argumento) y tmux lo pasa por un shell (`sh -c`), que expande `$HOME`; con varios
     /// argumentos tmux hace `execvp` directo y no expande nada. Con ssh, el shell remoto
     /// vuelve a partirlo y expande `$HOME` él mismo: en ambos casos el resultado es el mismo.
-    public static func remoteArguments(_ config: ClaudeRemoteConfig) -> [String] {
-        var arguments = ["tmux", "new-session", "-A", "-s", config.effectiveSessionName]
+    public static func remoteArguments(_ config: ClaudeRemoteConfig, session: String? = nil) -> [String] {
+        var arguments = ["tmux", "new-session", "-A", "-s", session ?? config.effectiveSessionName]
         if let directory = config.workingDirectory { arguments += ["-c", directory] }
         return arguments + [config.command.split(separator: " ").joined(separator: " ")]
     }
@@ -215,13 +223,17 @@ public enum ClaudeRemoteCommand {
     }
 
     public static func command(
-        config: ClaudeRemoteConfig, host: SSHHost, mosh: MoshLocation?, controlPath: String?
+        config: ClaudeRemoteConfig, host: SSHHost, mosh: MoshLocation?, controlPath: String?, session: String? = nil
     ) throws -> (command: String, transport: ClaudeRemoteConfig.Transport) {
         let issues = config.issues
         guard issues.isEmpty else { throw BuildError.invalid(issues) }
+        // Va en la línea de comando: solo caracteres que ningún shell interpreta.
+        if let session, !ClaudeRemoteConfig.isSafeSessionName(session) {
+            throw BuildError.invalid([.badSessionName])
+        }
         guard host.alias == config.hostAlias else { throw BuildError.hostMismatch }
         let transport = try resolvedTransport(config, mosh: mosh)
-        let remote = remoteArguments(config)
+        let remote = remoteArguments(config, session: session)
 
         if transport == .ssh {
             // Una sola cadena para el shell del servidor: `ssh -t host '<comando>'`.
